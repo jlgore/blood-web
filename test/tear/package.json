@@ -1,0 +1,13 @@
+{
+  "name": "blood-web-acp-tear-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:driver": "mkdir -p .bin && ${BLOOD_BIN:-blood} build acp.tear_driver.main -o .bin/acp-tear-driver",
+    "test:tear": "tear test acp_protocol.tear.ts --runs 300",
+    "test:tear:bug": "tear test acp_protocol.tear.ts --plant-bug"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "^0.4.0"
+  }
+}

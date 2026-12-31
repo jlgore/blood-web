@@ -1,0 +1,706 @@
+/// ACP v1 JSON wire encoders (strict camelCase, discriminated unions, zero trailing newlines).
+namespace acp
+
+priv fn write_impl(mut w: std.json.Writer, info: Implementation) {
+    w.object { mut w =>
+        w.field_str("name", info.name)
+        w.field_str("version", info.version)
+        if info.title is .Some(t) {
+            w.field_str("title", t)
+        }
+    }
+}
+
+priv fn write_client_caps(mut w: std.json.Writer, caps: ClientCapabilities) {
+    w.object { mut w =>
+        if caps.fs.read_text_file || caps.fs.write_text_file {
+            w.field_object("fs") { mut w =>
+                if caps.fs.read_text_file {
+                    w.field_bool("readTextFile", true)
+                }
+                if caps.fs.write_text_file {
+                    w.field_bool("writeTextFile", true)
+                }
+            }
+        }
+        if caps.terminal {
+            w.field_bool("terminal", true)
+        }
+        if caps.config_options_boolean {
+            w.field_object("session") { mut w =>
+                w.field_object("configOptions") { mut w =>
+                    w.field_bool("boolean", true)
+                }
+            }
+        }
+    }
+}
+
+priv fn write_agent_caps(mut w: std.json.Writer, caps: AgentCapabilities) {
+    w.object { mut w =>
+        if caps.load_session {
+            w.field_bool("loadSession", true)
+        }
+        if caps.prompt.image || caps.prompt.audio || caps.prompt.embedded_context {
+            w.field_object("promptCapabilities") { mut w =>
+                if caps.prompt.image {
+                    w.field_bool("image", true)
+                }
+                if caps.prompt.audio {
+                    w.field_bool("audio", true)
+                }
+                if caps.prompt.embedded_context {
+                    w.field_bool("embeddedContext", true)
+                }
+            }
+        }
+        if caps.mcp.http || caps.mcp.sse {
+            w.field_object("mcpCapabilities") { mut w =>
+                if caps.mcp.http {
+                    w.field_bool("http", true)
+                }
+                if caps.mcp.sse {
+                    w.field_bool("sse", true)
+                }
+            }
+        }
+        if caps.session.list || caps.session.resume || caps.session.close || caps.session.delete {
+            w.field_object("sessionCapabilities") { mut w =>
+                if caps.session.list {
+                    w.field_object("list") { _ => () }
+                }
+                if caps.session.resume {
+                    w.field_object("resume") { _ => () }
+                }
+                if caps.session.close {
+                    w.field_object("close") { _ => () }
+                }
+                if caps.session.delete {
+                    w.field_object("delete") { _ => () }
+                }
+            }
+        }
+    }
+}
+
+priv fn write_auth_method(mut w: std.json.Writer, m: AuthMethod) {
+    w.object { mut w =>
+        w.field_str("id", m.id)
+        w.field_str("name", m.name)
+        if m.description is .Some(d) {
+            w.field_str("description", d)
+        }
+    }
+}
+
+priv fn write_mcp_server(mut w: std.json.Writer, srv: McpServer) {
+    match srv {
+        .Stdio { name, command, args, env } => w.object { mut w =>
+            w.field_str("name", name)
+            w.field_str("command", command)
+            w.field_array("args") { mut w =>
+                for a in args {
+                    w.str(a)
+                }
+            }
+            w.field_array("env") { mut w =>
+                for ev in env {
+                    w.object { mut w =>
+                        w.field_str("name", ev.name)
+                        w.field_str("value", ev.value)
+                    }
+                }
+            }
+        },
+        .Http { name, url, headers } => w.object { mut w =>
+            w.field_str("type", "http")
+            w.field_str("name", name)
+            w.field_str("url", url)
+            w.field_array("headers") { mut w =>
+                for h in headers {
+                    w.object { mut w =>
+                        w.field_str("name", h.name)
+                        w.field_str("value", h.value)
+                    }
+                }
+            }
+        },
+        .Sse { name, url, headers } => w.object { mut w =>
+            w.field_str("type", "sse")
+            w.field_str("name", name)
+            w.field_str("url", url)
+            w.field_array("headers") { mut w =>
+                for h in headers {
+                    w.object { mut w =>
+                        w.field_str("name", h.name)
+                        w.field_str("value", h.value)
+                    }
+                }
+            }
+        },
+    }
+}
+
+priv fn write_content_block(mut w: std.json.Writer, block: ContentBlock) {
+    match block {
+        .Text { text } => w.object { mut w =>
+            w.field_str("type", "text")
+            w.field_str("text", text)
+        },
+        .Image { data, mime_type, uri } => w.object { mut w =>
+            w.field_str("type", "image")
+            w.field_str("data", data)
+            w.field_str("mimeType", mime_type)
+            if uri is .Some(u) {
+                w.field_str("uri", u)
+            }
+        },
+        .Audio { data, mime_type } => w.object { mut w =>
+            w.field_str("type", "audio")
+            w.field_str("data", data)
+            w.field_str("mimeType", mime_type)
+        },
+        .ResourceLink { uri, name, title, description, mime_type, size } => w.object { mut w =>
+            w.field_str("type", "resource_link")
+            w.field_str("uri", uri)
+            w.field_str("name", name)
+            if title is .Some(t) {
+                w.field_str("title", t)
+            }
+            if description is .Some(d) {
+                w.field_str("description", d)
+            }
+            if mime_type is .Some(m) {
+                w.field_str("mimeType", m)
+            }
+            if size is .Some(sz) {
+                w.field_u64("size", sz)
+            }
+        },
+        .Resource { resource } => w.object { mut w =>
+            w.field_str("type", "resource")
+            w.key("resource")
+            match resource {
+                .Text { uri, text, mime_type } => w.object { mut w =>
+                    w.field_str("uri", uri)
+                    w.field_str("text", text)
+                    if mime_type is .Some(m) {
+                        w.field_str("mimeType", m)
+                    }
+                },
+                .Blob { uri, blob, mime_type } => w.object { mut w =>
+                    w.field_str("uri", uri)
+                    w.field_str("blob", blob)
+                    if mime_type is .Some(m) {
+                        w.field_str("mimeType", m)
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn write_tool_call_content(mut w: std.json.Writer, item: ToolCallContent) {
+    match item {
+        .Content { content } => w.object { mut w =>
+            w.field_str("type", "content")
+            w.key("content")
+            write_content_block(mut w, content)
+        },
+        .Diff { path, old_text, new_text } => w.object { mut w =>
+            w.field_str("type", "diff")
+            w.field_str("path", path)
+            if old_text is .Some(old) {
+                w.field_str("oldText", old)
+            }
+            w.field_str("newText", new_text)
+        },
+        .Terminal { terminal_id } => w.object { mut w =>
+            w.field_str("type", "terminal")
+            w.field_str("terminalId", terminal_id)
+        },
+        .Session { session_id } => w.object { mut w =>
+            w.field_str("type", "session")
+            w.field_str("sessionId", session_id)
+        },
+    }
+}
+
+priv fn write_tool_locations(mut w: std.json.Writer, locs: [ToolCallLocation]) {
+    w.field_array("locations") { mut w =>
+        for loc in locs {
+            w.object { mut w =>
+                w.field_str("path", loc.path)
+                if loc.line is .Some(ln) {
+                    w.field_u64("line", ln)
+                }
+            }
+        }
+    }
+}
+
+priv fn write_tool_call_update_fields(mut w: std.json.Writer, u: ToolCallUpdate) {
+    w.field_str("toolCallId", u.tool_call_id)
+    if u.title is .Some(t) {
+        w.field_str("title", t)
+    }
+    if u.name is .Some(n) {
+        w.field_str("name", n)
+    }
+    if u.kind is .Some(k) {
+        w.field_str("kind", k.as_str())
+    }
+    if u.status is .Some(st) {
+        w.field_str("status", st.as_str())
+    }
+    if u.content is .Some(items) {
+        w.field_array("content") { mut w =>
+            for item in items {
+                write_tool_call_content(mut w, item)
+            }
+        }
+    }
+    if u.locations is .Some(locs) {
+        write_tool_locations(mut w, locs)
+    }
+    if u.raw_input is .Some(raw) {
+        if (try compact_json(raw)) is .Ok(compact) {
+            if (try w.field_raw("rawInput", compact)) is .Err(_) {
+                ()
+            }
+        }
+    }
+    if u.raw_output is .Some(raw) {
+        if (try compact_json(raw)) is .Ok(compact) {
+            if (try w.field_raw("rawOutput", compact)) is .Err(_) {
+                ()
+            }
+        }
+    }
+}
+
+priv fn write_modes(mut w: std.json.Writer, modes: SessionModeState) {
+    w.object { mut w =>
+        w.field_str("currentModeId", modes.current_mode_id)
+        w.field_array("availableModes") { mut w =>
+            for m in modes.available_modes {
+                w.object { mut w =>
+                    w.field_str("id", m.id)
+                    w.field_str("name", m.name)
+                    if m.description is .Some(d) {
+                        w.field_str("description", d)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Encodes `InitializeRequest` as compact JSON.
+pub fn encode_initialize_request(req: InitializeRequest) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("protocolVersion", req.protocol_version.to_u64())
+        w.key("clientCapabilities")
+        write_client_caps(mut w, req.client_capabilities)
+        if req.client_info is .Some(info) {
+            w.key("clientInfo")
+            write_impl(mut w, info)
+        }
+    }
+    w.finish()
+}
+
+/// Encodes `InitializeResponse` as compact JSON.
+pub fn encode_initialize_response(res: InitializeResponse) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("protocolVersion", res.protocol_version.to_u64())
+        w.key("agentCapabilities")
+        write_agent_caps(mut w, res.agent_capabilities)
+        if !res.auth_methods.is_empty() {
+            w.field_array("authMethods") { mut w =>
+                for m in res.auth_methods {
+                    write_auth_method(mut w, m)
+                }
+            }
+        }
+        if res.agent_info is .Some(info) {
+            w.key("agentInfo")
+            write_impl(mut w, info)
+        }
+    }
+    w.finish()
+}
+
+/// Encodes `AuthenticateRequest` as compact JSON.
+pub fn encode_authenticate_request(req: AuthenticateRequest) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("methodId", req.method_id)
+    }
+    w.finish()
+}
+
+/// Encodes `NewSessionRequest` as compact JSON.
+pub fn encode_new_session_request(req: NewSessionRequest) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("cwd", req.cwd)
+        if !req.additional_directories.is_empty() {
+            w.field_array("additionalDirectories") { mut w =>
+                for d in req.additional_directories {
+                    w.str(d)
+                }
+            }
+        }
+        w.field_array("mcpServers") { mut w =>
+            for srv in req.mcp_servers {
+                write_mcp_server(mut w, srv)
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Encodes `NewSessionResponse` as compact JSON.
+pub fn encode_new_session_response(res: NewSessionResponse) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("sessionId", res.session_id)
+        if res.modes is .Some(modes) {
+            w.key("modes")
+            write_modes(mut w, modes)
+        }
+        if res.config_options_raw is .Some(raw) {
+            if (try compact_json(raw)) is .Ok(compact) {
+                if (try w.field_raw("configOptions", compact)) is .Err(_) {
+                    ()
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Encodes `LoadSessionRequest` as compact JSON.
+pub fn encode_load_session_request(req: LoadSessionRequest) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("sessionId", req.session_id)
+        w.field_str("cwd", req.cwd)
+        if !req.additional_directories.is_empty() {
+            w.field_array("additionalDirectories") { mut w =>
+                for d in req.additional_directories {
+                    w.str(d)
+                }
+            }
+        }
+        w.field_array("mcpServers") { mut w =>
+            for srv in req.mcp_servers {
+                write_mcp_server(mut w, srv)
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Encodes `LoadSessionResponse` as compact JSON.
+pub fn encode_load_session_response(res: LoadSessionResponse) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        if res.modes is .Some(modes) {
+            w.key("modes")
+            write_modes(mut w, modes)
+        }
+        if res.config_options_raw is .Some(raw) {
+            if (try compact_json(raw)) is .Ok(compact) {
+                if (try w.field_raw("configOptions", compact)) is .Err(_) {
+                    ()
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Encodes `SetSessionModeRequest` as compact JSON.
+pub fn encode_set_session_mode_request(req: SetSessionModeRequest) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("sessionId", req.session_id)
+        w.field_str("modeId", req.mode_id)
+    }
+    w.finish()
+}
+
+/// Encodes `SetSessionConfigOptionRequest` as compact JSON (select or boolean form).
+pub fn encode_set_session_config_option_request(req: SetSessionConfigOptionRequest) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("sessionId", req.session_id)
+        w.field_str("configId", req.config_id)
+        match req.value {
+            .Select { value } => w.field_str("value", value),
+            .Bool { value } => {
+                w.field_str("type", "boolean")
+                w.field_bool("value", value)
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Encodes `SetSessionConfigOptionResponse` as compact JSON after validating `configOptions` is an array.
+pub fn encode_set_session_config_option_response(res: SetSessionConfigOptionResponse) -> str fails { EncodeError } {
+    let compact = compact_json(res.config_options_raw)?
+    if compact.is_empty() || compact.byte(0) != '[' {
+        fail EncodeError { message: "configOptions must be a JSON array" }
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_raw("configOptions", compact) catch {
+            bad => fail EncodeError { message: bad.format() },
+        }
+    }
+    w.finish()
+}
+
+/// Encodes `PromptRequest` as compact JSON.
+pub fn encode_prompt_request(req: PromptRequest) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("sessionId", req.session_id)
+        w.field_array("prompt") { mut w =>
+            for part in req.prompt {
+                write_content_block(mut w, part)
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Encodes `PromptResponse` as compact JSON.
+pub fn encode_prompt_response(res: PromptResponse) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("stopReason", res.stop_reason.as_str())
+    }
+    w.finish()
+}
+
+/// Encodes a `session/cancel` notification parameter object.
+pub fn encode_cancel_notification(session_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("sessionId", session_id)
+    }
+    w.finish()
+}
+
+/// Encodes a `$/cancel_request` notification parameter object.
+pub fn encode_cancel_request_notification(request_id: jsonrpc.Id) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"requestId\":")
+    jsonrpc.encode_id_into(request_id, mut out)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Encodes `RequestPermissionRequest` as compact JSON.
+pub fn encode_request_permission_request(req: RequestPermissionRequest) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("sessionId", req.session_id)
+        w.field_object("toolCall") { mut w =>
+            write_tool_call_update_fields(mut w, req.tool_call)
+        }
+        w.field_array("options") { mut w =>
+            for opt in req.options {
+                w.object { mut w =>
+                    w.field_str("optionId", opt.option_id)
+                    w.field_str("name", opt.name)
+                    w.field_str("kind", opt.kind.as_str())
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Encodes `RequestPermissionResponse` as compact JSON.
+pub fn encode_request_permission_response(res: RequestPermissionResponse) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_object("outcome") { mut w =>
+            match res.outcome {
+                .Cancelled => w.field_str("outcome", "cancelled"),
+                .Selected { option_id } => {
+                    w.field_str("outcome", "selected")
+                    w.field_str("optionId", option_id)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Encodes a `session/update` notification parameter object.
+pub fn encode_session_notification(session_id: str, update: SessionUpdate) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("sessionId", session_id)
+        w.key("update")
+        match update {
+            .UserMessageChunk { content, message_id } => w.object { mut w =>
+                w.field_str("sessionUpdate", "user_message_chunk")
+                w.key("content")
+                write_content_block(mut w, content)
+                if message_id is .Some(mid) {
+                    w.field_str("messageId", mid)
+                }
+            },
+            .AgentMessageChunk { content, message_id } => w.object { mut w =>
+                w.field_str("sessionUpdate", "agent_message_chunk")
+                w.key("content")
+                write_content_block(mut w, content)
+                if message_id is .Some(mid) {
+                    w.field_str("messageId", mid)
+                }
+            },
+            .AgentThoughtChunk { content, message_id } => w.object { mut w =>
+                w.field_str("sessionUpdate", "agent_thought_chunk")
+                w.key("content")
+                write_content_block(mut w, content)
+                if message_id is .Some(mid) {
+                    w.field_str("messageId", mid)
+                }
+            },
+            .ToolCall { call } => w.object { mut w =>
+                w.field_str("sessionUpdate", "tool_call")
+                w.field_str("toolCallId", call.tool_call_id)
+                w.field_str("title", call.title)
+                if call.name is .Some(n) {
+                    w.field_str("name", n)
+                }
+                if call.kind is .Some(k) {
+                    w.field_str("kind", k.as_str())
+                }
+                if call.status is .Some(st) {
+                    w.field_str("status", st.as_str())
+                }
+                if !call.content.is_empty() {
+                    w.field_array("content") { mut w =>
+                        for item in call.content {
+                            write_tool_call_content(mut w, item)
+                        }
+                    }
+                }
+                if !call.locations.is_empty() {
+                    write_tool_locations(mut w, call.locations)
+                }
+                if call.raw_input is .Some(raw) {
+                    if (try compact_json(raw)) is .Ok(compact) {
+                        if (try w.field_raw("rawInput", compact)) is .Err(_) {
+                            ()
+                        }
+                    }
+                }
+                if call.raw_output is .Some(raw) {
+                    if (try compact_json(raw)) is .Ok(compact) {
+                        if (try w.field_raw("rawOutput", compact)) is .Err(_) {
+                            ()
+                        }
+                    }
+                }
+            },
+            .ToolCallUpdate { update: tc_upd } => w.object { mut w =>
+                w.field_str("sessionUpdate", "tool_call_update")
+                write_tool_call_update_fields(mut w, tc_upd)
+            },
+            .Plan { entries } => w.object { mut w =>
+                w.field_str("sessionUpdate", "plan")
+                w.field_array("entries") { mut w =>
+                    for entry in entries {
+                        w.object { mut w =>
+                            w.field_str("content", entry.content)
+                            w.field_str("priority", entry.priority.as_str())
+                            w.field_str("status", entry.status.as_str())
+                        }
+                    }
+                }
+            },
+            .CurrentModeUpdate { current_mode_id } => w.object { mut w =>
+                w.field_str("sessionUpdate", "current_mode_update")
+                w.field_str("currentModeId", current_mode_id)
+            },
+            .SessionInfoUpdate { raw, .. } => write_raw_or_fallback_update(mut w, raw, "session_info_update"),
+            .ConfigOptionUpdate { raw } => write_raw_or_fallback_update(mut w, raw, "config_option_update"),
+            .AvailableCommandsUpdate { raw } => write_raw_or_fallback_update(mut w, raw, "available_commands_update"),
+            .UsageUpdate { raw } => write_raw_or_fallback_update(mut w, raw, "usage_update"),
+            .Unknown { kind, raw } => write_raw_or_fallback_update(mut w, raw, kind),
+        }
+    }
+    w.finish()
+}
+
+priv fn write_raw_or_fallback_update(mut w: std.json.Writer, raw: str, kind: str) {
+    if (try compact_json(raw)) is .Ok(compact) {
+        if !compact.is_empty() && compact.byte(0) == '{' && (try w.raw(compact)) is .Ok(()) {
+            return
+        }
+    }
+    w.object { mut w => w.field_str("sessionUpdate", kind) }
+}
+
+/// Encodes `ReadTextFileResponse` as compact JSON.
+pub fn encode_read_text_file_response(res: ReadTextFileResponse) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("content", res.content)
+    }
+    w.finish()
+}
+
+/// Encodes `CreateTerminalResponse` as compact JSON.
+pub fn encode_create_terminal_response(res: CreateTerminalResponse) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("terminalId", res.terminal_id)
+    }
+    w.finish()
+}
+
+/// Encodes `TerminalOutputResponse` as compact JSON.
+pub fn encode_terminal_output_response(res: TerminalOutputResponse) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("output", res.output)
+        w.field_bool("truncated", res.truncated)
+        if res.exit_status is .Some(st) {
+            w.field_object("exitStatus") { mut w =>
+                if st.exit_code is .Some(code) {
+                    w.field_i64("exitCode", code)
+                }
+                if st.signal is .Some(sig) {
+                    w.field_str("signal", sig)
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Encodes `TerminalExitStatus` (used for `terminal/wait_for_exit` response) as compact JSON.
+pub fn encode_terminal_exit_response(st: TerminalExitStatus) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        if st.exit_code is .Some(code) {
+            w.field_i64("exitCode", code)
+        }
+        if st.signal is .Some(sig) {
+            w.field_str("signal", sig)
+        }
+    }
+    w.finish()
+}

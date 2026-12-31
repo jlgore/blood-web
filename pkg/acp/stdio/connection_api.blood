@@ -1,0 +1,229 @@
+/// Non-blocking `start_*` request senders and inbound reply forwarders for `Connection`.
+namespace acp.stdio
+
+pub fn Connection.start_initialize(
+    mut conn: Connection,
+) -> acp.RequestId needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidState, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let deadline = saturating_add_u64(std.sys.Clock.now(), 5_000_000_000)
+    let req_id = conn.client.send_initialize()?
+    flush_started_request_until(mut conn, req_id, deadline)?
+    req_id
+}
+
+pub fn Connection.start_authenticate(
+    mut conn: Connection,
+    move method_id: str,
+) -> acp.RequestId needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidState, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let deadline = saturating_add_u64(std.sys.Clock.now(), 5_000_000_000)
+    let req_id = conn.client.send_authenticate(move method_id)?
+    flush_started_request_until(mut conn, req_id, deadline)?
+    req_id
+}
+
+pub fn Connection.start_session_new(
+    mut conn: Connection,
+    req: acp.NewSessionRequest,
+) -> acp.RequestId needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidConfig, acp.InvalidState, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let deadline = saturating_add_u64(std.sys.Clock.now(), 5_000_000_000)
+    let req_id = conn.client.send_session_new(req)?
+    flush_started_request_until(mut conn, req_id, deadline)?
+    req_id
+}
+
+pub fn Connection.start_session_load(
+    mut conn: Connection,
+    req: acp.LoadSessionRequest,
+) -> acp.RequestId needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidState, acp.UnsupportedCapability, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let deadline = saturating_add_u64(std.sys.Clock.now(), 5_000_000_000)
+    let req_id = conn.client.send_session_load(req)?
+    flush_started_request_until(mut conn, req_id, deadline)?
+    req_id
+}
+
+pub fn Connection.start_set_mode(
+    mut conn: Connection,
+    move session_id: str,
+    move mode_id: str,
+) -> acp.RequestId needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidState, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let deadline = saturating_add_u64(std.sys.Clock.now(), 5_000_000_000)
+    let req_id = conn.client.send_session_set_mode(move session_id, move mode_id)?
+    flush_started_request_until(mut conn, req_id, deadline)?
+    req_id
+}
+
+pub fn Connection.start_set_config_option(
+    mut conn: Connection,
+    move session_id: str,
+    move config_id: str,
+    move value: acp.ConfigOptionValue,
+) -> acp.RequestId needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidState, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let deadline = saturating_add_u64(std.sys.Clock.now(), 5_000_000_000)
+    let req_id = conn.client.send_session_set_config_option(move session_id, move config_id, move value)?
+    flush_started_request_until(mut conn, req_id, deadline)?
+    req_id
+}
+
+pub fn Connection.start_prompt(
+    mut conn: Connection,
+    move session_id: str,
+    prompt: Vec<acp.ContentBlock>,
+    timeout_ns: u64 = 10_000_000_000,
+) -> acp.RequestId needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidState, acp.UnsupportedCapability, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    if timeout_ns == 0 {
+        fail Timeout { message: "session/prompt timed out" }
+    }
+    let deadline = saturating_add_u64(std.sys.Clock.now(), timeout_ns)
+    let req_id = conn.client.send_prompt(move session_id, prompt)?
+    flush_started_request_until(mut conn, req_id, deadline)?
+    req_id
+}
+
+pub fn Connection.start_custom_request(
+    mut conn: Connection,
+    method: str,
+    params_json: Option<str>,
+) -> acp.RequestId needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidState, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let deadline = saturating_add_u64(std.sys.Clock.now(), 5_000_000_000)
+    let req_id = conn.client.send_custom_request(method, params_json)?
+    flush_started_request_until(mut conn, req_id, deadline)?
+    req_id
+}
+
+pub fn Connection.send_custom_notification(
+    mut conn: Connection,
+    method: str,
+    params_json: Option<str>,
+) needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidState, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    conn.client.send_custom_notification(method, params_json)?
+    conn.flush()?
+}
+
+pub fn Connection.cancel(
+    mut conn: Connection,
+    session_id: str,
+) needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidState, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    conn.client.send_cancel(session_id)?
+    conn.flush()?
+}
+
+/// Locally aborts an in-flight request.
+///
+/// If the request's frame has not yet been transmitted, discards it cleanly without retiring
+/// the connection. If the request was partially written or was an already-transmitted active
+/// prompt, retires the connection so stale remote turns and same-session permissions cannot
+/// pollute subsequent turns.
+pub fn Connection.abort_request(mut conn: Connection, request: acp.RequestId) {
+    let was_active_prompt = conn.client.active_prompt_request_id() == .Some(request)
+    let unsent_in_client = conn.client.has_unsent_request(request)
+    conn.client.abort_request(request)
+    let unsent_in_conn = drop_pending_request_frame(mut conn, request)
+    if was_active_prompt && !unsent_in_client && !unsent_in_conn {
+        retire_connection(mut conn)
+    }
+}
+
+pub fn Connection.select_permission(
+    mut conn: Connection,
+    id: acp.PermissionId,
+    option_id: Option<str>,
+) -> acp.ReplyStatus needs { std.sys.Clock, std.tasks.Tasks } fails { Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let st = conn.client.select_permission(id, option_id)
+    if st is .Queued { conn.flush()? }
+    st
+}
+
+pub fn Connection.cancel_permission(
+    mut conn: Connection,
+    id: acp.PermissionId,
+) -> acp.ReplyStatus needs { std.sys.Clock, std.tasks.Tasks } fails { Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let st = conn.client.cancel_permission(id)
+    if st is .Queued { conn.flush()? }
+    st
+}
+
+pub fn Connection.cancel_all_permissions(mut conn: Connection) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let n = conn.client.cancel_all_permissions()
+    if n > 0 && !conn.closed {
+        let deadline = saturating_add_u64(std.sys.Clock.now(), CLOSE_FLUSH_BUDGET_NS)
+        let _flushed: Option<()> = try conn.flush_until(deadline, .None)
+    }
+    n
+}
+
+pub fn Connection.reply_fs_read(
+    mut conn: Connection,
+    id: acp.InboundId,
+    content: str,
+) -> acp.ReplyStatus needs { std.sys.Clock, std.tasks.Tasks } fails { acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let st = conn.client.reply_fs_read(id, content)?
+    if st is .Queued { conn.flush()? }
+    st
+}
+
+pub fn Connection.reply_fs_write(
+    mut conn: Connection,
+    id: acp.InboundId,
+) -> acp.ReplyStatus needs { std.sys.Clock, std.tasks.Tasks } fails { acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let st = conn.client.reply_fs_write(id)?
+    if st is .Queued { conn.flush()? }
+    st
+}
+
+pub fn Connection.reply_terminal_create(
+    mut conn: Connection,
+    id: acp.InboundId,
+    move terminal_id: str,
+) -> acp.ReplyStatus needs { std.sys.Clock, std.tasks.Tasks } fails { acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let st = conn.client.reply_terminal_create(id, move terminal_id)?
+    if st is .Queued { conn.flush()? }
+    st
+}
+
+pub fn Connection.reply_terminal_output(
+    mut conn: Connection,
+    id: acp.InboundId,
+    res: acp.TerminalOutputResponse,
+) -> acp.ReplyStatus needs { std.sys.Clock, std.tasks.Tasks } fails { acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let st = conn.client.reply_terminal_output(id, res)?
+    if st is .Queued { conn.flush()? }
+    st
+}
+
+pub fn Connection.reply_terminal_wait(
+    mut conn: Connection,
+    id: acp.InboundId,
+    status: acp.TerminalExitStatus,
+) -> acp.ReplyStatus needs { std.sys.Clock, std.tasks.Tasks } fails { acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let st = conn.client.reply_terminal_wait(id, status)?
+    if st is .Queued { conn.flush()? }
+    st
+}
+
+pub fn Connection.reply_empty(
+    mut conn: Connection,
+    id: acp.InboundId,
+) -> acp.ReplyStatus needs { std.sys.Clock, std.tasks.Tasks } fails { acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let st = conn.client.reply_empty(id)?
+    if st is .Queued { conn.flush()? }
+    st
+}
+
+pub fn Connection.reply_raw(
+    mut conn: Connection,
+    id: acp.InboundId,
+    raw_result: str,
+) -> acp.ReplyStatus needs { std.sys.Clock, std.tasks.Tasks } fails { acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let st = conn.client.reply_raw(id, raw_result)?
+    if st is .Queued { conn.flush()? }
+    st
+}
+
+pub fn Connection.reply_error(
+    mut conn: Connection,
+    id: acp.InboundId,
+    err: jsonrpc.RpcError,
+) -> acp.ReplyStatus needs { std.sys.Clock, std.tasks.Tasks } fails { acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let st = conn.client.reply_error(id, err)?
+    if st is .Queued { conn.flush()? }
+    st
+}

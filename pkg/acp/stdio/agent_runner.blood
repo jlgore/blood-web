@@ -1,0 +1,185 @@
+/// Bounded newline-delimited JSON-RPC stdio runner for `acp.Agent` (mirrors `mcp.stdio.Runner`).
+namespace acp.stdio
+
+/// Default maximum byte count requested per stdin read call (64 KiB).
+pub const DEFAULT_READ_CHUNK_BYTES: u64 = 65_536
+
+/// Configuration for `AgentRunner`.
+@derive(Copy, Eq, Show)
+pub struct AgentRunner.Options {
+    pub read_chunk_bytes: u64 = DEFAULT_READ_CHUNK_BYTES
+}
+
+/// Lifecycle state of an `AgentRunner`.
+@derive(Copy, Eq, Show)
+pub enum StopReason {
+    Running
+    Eof
+    BrokenPipe
+}
+
+/// Drives an `acp.Agent` over `std.sys.Stdio` using newline-delimited JSON-RPC.
+///
+/// Never writes to stderr; uses `std.sys.Stdio.write_out_no_sigpipe` so a closed stdout pipe
+/// records `StopReason.BrokenPipe` instead of raising `SIGPIPE`.
+pub struct AgentRunner {
+    priv framer: Option<acp.LineFramer>
+    priv read_buf: std.bytes.Bytes
+    priv read_pos: u64
+    priv line_buf: std.bytes.Bytes
+    priv write_buf: std.bytes.Bytes
+    priv pending_out: std.VecDeque<acp.Outbound>
+    priv stop: StopReason
+    priv options: AgentRunner.Options
+}
+
+/// Creates an `AgentRunner` with `options`.
+pub fn AgentRunner.new(options: AgentRunner.Options = AgentRunner.Options {}) -> AgentRunner {
+    AgentRunner {
+        framer: .None,
+        read_buf: std.bytes.Bytes.new(),
+        read_pos: 0,
+        line_buf: std.bytes.Bytes.new(),
+        write_buf: std.bytes.Bytes.new(),
+        pending_out: std.VecDeque.new<acp.Outbound>(),
+        stop: .Running,
+        options,
+    }
+}
+
+/// Returns why the runner stopped, or `StopReason.Running` while active.
+pub fn AgentRunner.stop_reason(r: AgentRunner) -> StopReason {
+    r.stop
+}
+
+/// Flushes queued outbound frames from `AgentRunner` and `agent` to stdout.
+pub fn AgentRunner.flush(
+    mut r: AgentRunner,
+    mut agent: acp.Agent,
+) -> bool needs { std.sys.Stdio } fails { EmbeddedNewline, IoFailure } {
+    if r.stop is .BrokenPipe {
+        return false
+    }
+    if agent.has_outbound() {
+        for frame in move agent.take_outbound() {
+            if acp.has_embedded_newline(frame.bytes.view_of()) {
+                fail EmbeddedNewline { message: "outbound ACP frame contains embedded CR/LF" }
+            }
+            r.pending_out.push_back(move frame)
+        }
+    }
+    while !r.pending_out.is_empty() {
+        if r.pending_out.front() is .Some(frame) {
+            let bytes = frame.bytes.view_of()
+            r.write_buf.clear()
+            r.write_buf.reserve(bytes.len() + 1)
+            r.write_buf.push_bytes(bytes)
+            r.write_buf.push_byte('\n')
+        }
+        std.sys.Stdio.write_out_no_sigpipe(r.write_buf.view_of()) catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .BrokenPipe {
+                    r.pending_out = std.VecDeque.new<acp.Outbound>()
+                    r.stop = .BrokenPipe
+                    return false
+                }
+                fail IoFailure { message: "${path}: ${kind.message()}" }
+            }
+        }
+        let _ = r.pending_out.pop_front()
+    }
+    true
+}
+
+/// Flushes outbound frames, then reads and feeds stdin until the next `acp.Agent.Event`, EOF, or broken pipe.
+pub fn AgentRunner.next(
+    mut r: AgentRunner,
+    mut agent: acp.Agent,
+) -> Option<acp.Agent.Event> needs { std.sys.Stdio } fails { acp.InvalidConfig, EmbeddedNewline, IoFailure } {
+    if r.options.read_chunk_bytes == 0 {
+        fail acp.InvalidConfig { message: "read_chunk_bytes must be greater than 0" }
+    }
+    let framer = take_agent_framer(mut r, agent.max_message_bytes())?
+    let res = run_agent_loop(mut r, mut framer, mut agent) catch {
+        err => {
+            r.framer = .Some(move framer)
+            fail err
+        }
+    }
+    r.framer = .Some(move framer)
+    res
+}
+
+priv fn take_agent_framer(mut r: AgentRunner, max_line_bytes: u64) -> acp.LineFramer fails { acp.InvalidConfig } {
+    let existing = std.mem.replace<Option<acp.LineFramer>>(mut r.framer, .None)
+    if move existing is .Some(f) {
+        if f.max_line_bytes() == max_line_bytes {
+            return f
+        }
+    }
+    acp.LineFramer.new(max_line_bytes)?
+}
+
+priv fn run_agent_loop(
+    mut r: AgentRunner,
+    mut framer: acp.LineFramer,
+    mut agent: acp.Agent,
+) -> Option<acp.Agent.Event> needs { std.sys.Stdio } fails { EmbeddedNewline, IoFailure } {
+    loop {
+        if !r.flush(mut agent)? {
+            return .None
+        }
+        if !(r.stop is .Running) {
+            return .None
+        }
+        if r.read_pos < r.read_buf.len() {
+            let step = framer.feed(
+                r.read_buf.view_range(r.read_pos, r.read_buf.len()),
+                mut r.line_buf,
+            )
+            match step {
+                .Line(consumed) => {
+                    r.read_pos += consumed
+                    if r.read_pos >= r.read_buf.len() {
+                        r.read_buf.clear()
+                        r.read_pos = 0
+                    }
+                    if agent.feed(r.line_buf.view_of()) is .Some(ev) {
+                        if !r.flush(mut agent)? {
+                            return .None
+                        }
+                        return .Some(ev)
+                    }
+                    continue
+                }
+                .TooLong(consumed) => {
+                    r.read_pos += consumed
+                    if r.read_pos >= r.read_buf.len() {
+                        r.read_buf.clear()
+                        r.read_pos = 0
+                    }
+                    agent.reject_oversized()
+                    continue
+                }
+                .NeedMore => {
+                    r.read_buf.clear()
+                    r.read_pos = 0
+                }
+            }
+        }
+        r.read_buf.clear()
+        r.read_pos = 0
+        let n = std.sys.Stdio.read_in_max(mut r.read_buf, r.options.read_chunk_bytes) catch {
+            std.sys.IoError { kind, path } => {
+                fail IoFailure { message: "${path}: ${kind.message()}" }
+            }
+        }
+        if n == 0 {
+            r.stop = .Eof
+            // NDJSON requires `\n`-delimited frames; discard any unterminated trailing bytes at EOF
+            // so a truncated or aborted client write can never be executed on disconnect.
+            framer.reset()
+            return .None
+        }
+    }
+}

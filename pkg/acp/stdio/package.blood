@@ -1,0 +1,12 @@
+/// `acp.stdio`: native newline-delimited JSON-RPC stdio transport, executable discovery,
+/// subprocess client (`Connection`, `propose`), and stdio `AgentRunner` for `acp`.
+Package {
+    name: "acp.stdio"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "acp" }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}

@@ -1,0 +1,722 @@
+/// Subprocess E2E and regression tests for `pkg/acp/stdio`, covering Spinal Cut's full ACP contract.
+namespace acp.stdio
+
+priv fn find_js_runtime() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if resolve_executable("node") is .Some(p) {
+        return .Some(p)
+    }
+    resolve_executable("bun")
+}
+
+priv fn fixture_script_director() -> str {
+    r#"const send=m=>console.log(JSON.stringify({jsonrpc:'2.0',...m}));
+let turn;
+(async()=>{
+const rl=(await import('node:readline')).createInterface({input:process.stdin});
+for await(const line of rl){
+const {id,method,params,result}=JSON.parse(line);
+if(method==='initialize')send({id,result:{protocolVersion:1,agentCapabilities:{loadSession:true},agentInfo:{name:'Fixture',version:'1'}}});
+if(method==='session/new'&&params.mcpServers[0]?.name==='spinal-cut'){
+send({method:'session/update',params:{sessionId:'one',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Pre-session notice'}}}});
+send({id,result:{sessionId:'one'}});
+}
+if(method==='session/load'){
+send({method:'session/update',params:{sessionId:params.sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Replayed history'}}}});
+send({id,result:{}});
+}
+if(method==='session/prompt'){
+turn=id;
+if(params.prompt[0].text.includes('current rules')){
+send({method:'session/update',params:{sessionId:'one',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Review'}}}});
+send({id:90,method:'session/request_permission',params:{sessionId:'one',toolCall:{toolCallId:'abc',title:'Run tool'},options:[{name:'Allow',kind:'allow_once',optionId:'ok'},{name:'Always',kind:'allow_always',optionId:'always'}]}});
+}
+if(params.prompt[0].text==='read-fs'){
+send({id:91,method:'fs/read_text_file',params:{sessionId:'one',path:'/tmp/demo.txt'}});
+}
+}
+if(id===90&&result?.outcome?.optionId==='ok')send({id:turn,result:{stopReason:'end_turn'}});
+if(id===91&&result?.content==='hello-fs')send({id:turn,result:{stopReason:'end_turn'}});
+if(method==='session/cancel')send({id:turn,result:{stopReason:'cancelled'}});
+}
+})();"#
+}
+
+priv fn fixture_script_proposal() -> str {
+    r#"const send=m=>console.log(JSON.stringify({jsonrpc:'2.0',...m}));
+let turn,proposal;
+(async()=>{
+const rl=(await import('node:readline')).createInterface({input:process.stdin});
+for await(const line of rl){
+const {id,method,params,result}=JSON.parse(line);
+if(method==='initialize')send({id,result:{protocolVersion:1,agentCapabilities:{promptCapabilities:{image:true}}}});
+if(method==='session/new'){proposal=params.mcpServers.length===0;send({id,result:{sessionId:'session'}});}
+if(method==='session/prompt'){
+turn=id;
+if(!proposal)send({id,result:{stopReason:'end_turn'}});
+else if(params.prompt[0].text==='wait')continue;
+else if(params.prompt[0].text==='overflow'){
+send({method:'session/update',params:{sessionId:'session',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'x'.repeat(2048)}}}});
+send({id:turn,result:{stopReason:'end_turn'}});
+}
+else if(params.prompt[0].text==='bad-json'){
+send({method:'session/update',params:{sessionId:'session',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'not-json'}}}});
+send({id:turn,result:{stopReason:'end_turn'}});
+}
+else if(params.prompt[0].text==='split-oversized'){
+send({method:'session/update',params:{sessionId:'session',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'{"summary":"'}}}});
+send({method:'session/update',params:{sessionId:'session',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Z'.repeat(4096)}}}});
+send({method:'session/update',params:{sessionId:'session',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'ok"}'}}}});
+send({id,result:{stopReason:'end_turn'}});
+}
+else send({id:99,method:'session/request_permission',params:{sessionId:'session',toolCall:{toolCallId:'abc'},options:[{name:'Allow',kind:'allow_once',optionId:'ok'}]}});
+}
+if(id===99&&result?.outcome?.outcome==='cancelled'){
+send({method:'session/update',params:{sessionId:'other-session',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'NOISE'}}}});
+send({method:'session/update',params:{sessionId:'session',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'```json\n{"summary":"test proposal"}\n```'}}}});
+send({id:turn,result:{stopReason:'end_turn'}});
+}
+}
+})();"#
+}
+
+test "resolve_executable and detect_presets behave safely" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert resolve_executable("") is .None
+        assert resolve_executable("definitely-nonexistent-acp-adapter-xyz-999") is .None
+        let list = detect_presets()
+        assert list.len() == 8
+        for item in list {
+            assert item.available == (item.executable is .Some(_))
+        }
+    }
+}
+
+test "ACP stdio negotiates MCP server, streams, asks OnceOnly permission, answers fs/read, replays session/load, and cancels" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let assert .Some(runtime) = find_js_runtime()
+        let tmp = std.test.TempDir.with_prefix("acp-stdio-dir-")?
+        let root = tmp.path()
+        defer tmp.close_quiet()
+
+        let c_opts = acp.Client.Options.new("Spinal Cut", "1.0")
+        c_opts.permission_filter = .OnceOnly
+        c_opts.capabilities.fs.read_text_file = true
+        let spawn = SpawnOptions {
+            spec: acp.AdapterSpec { command: runtime.clone(), args: ["-e", fixture_script_director()] },
+            cwd: root.clone(),
+            client: move c_opts,
+        }
+        let conn = Connection.connect(
+            move spawn,
+            [acp.McpServer.stdio("spinal-cut", "/bin/spinal-cut", ["--mcp-stdio"], [])],
+            10_000_000_000,
+            10_000_000_000,
+        )?
+        defer conn.close()
+        assert conn.is_ready()
+        assert conn.agent_display_name("fallback") == "Fixture"
+        assert conn.active_session_id() == .Some("one")
+
+        // Unrelated session/update sent before session/new response did not spin connect() and is preserved!
+        let pre_ev = conn.step(1_000_000_000)?
+        assert pre_ev is .Event { event: .SessionUpdate { update: .AgentMessageChunk { content: .Text { text: "Pre-session notice" }, .. }, .. } }
+
+        // session/load replays history updates without dropping them.
+        let replayed: Vec<str> = []
+        {
+            let load_turn = conn.begin_load_session(
+                acp.LoadSessionRequest { session_id: "one", cwd: root.clone(), mcp_servers: [] },
+                10_000_000_000,
+            )?
+            defer conn.end_load_session(move load_turn)
+            loop {
+                match conn.next_load_event(mut load_turn)? {
+                    .Loaded { .. } => break,
+                    .Event { event } => {
+                        if event is .SessionUpdate { update: .AgentMessageChunk { content: .Text { text }, .. }, .. } {
+                            replayed.push(text.clone())
+                        }
+                    }
+                }
+            }
+        }
+        assert replayed == ["Replayed history"]
+
+        // Streaming prompt + OnceOnly permission filtering.
+        let chunks: Vec<str> = []
+        let seen_option_ids: Vec<str> = []
+        let stop1 = {
+            let turn1 = conn.begin_prompt("one", [acp.ContentBlock.text("inspect current rules")], 10_000_000_000)?
+            defer conn.end_prompt(move turn1)
+            loop {
+                match conn.next_prompt_event(mut turn1)? {
+                    .Finished { stop_reason } => break stop_reason,
+                    .Event { event } => match move event {
+                        .SessionUpdate { update: .AgentMessageChunk { content: .Text { text }, .. }, .. } => {
+                            chunks.push(text.clone())
+                        }
+                        .PermissionRequested { id, request } => {
+                            for opt in request.options {
+                                seen_option_ids.push(opt.option_id.clone())
+                            }
+                            let _ = conn.select_permission(id, .Some("ok"))?
+                        }
+                        _ => ()
+                    },
+                }
+            }
+        }
+        assert stop1 is .EndTurn
+        assert chunks == ["Review"]
+        assert seen_option_ids == ["ok"]
+        assert !conn.is_busy()
+
+        // Advertised fs/read_text_file can be answered through Connection.reply_fs_read.
+        let stop_fs = {
+            let turn_fs = conn.begin_prompt("one", [acp.ContentBlock.text("read-fs")], 10_000_000_000)?
+            defer conn.end_prompt(move turn_fs)
+            loop {
+                match conn.next_prompt_event(mut turn_fs)? {
+                    .Finished { stop_reason } => break stop_reason,
+                    .Event { event } => {
+                        if event is .FsReadRequested { id, .. } {
+                            let _ = conn.reply_fs_read(id, "hello-fs")?
+                        }
+                    }
+                }
+            }
+        }
+        assert stop_fs is .EndTurn
+
+        // Cancel with grace period finishes cleanly.
+        let _ = conn.start_prompt("one", [acp.ContentBlock.text("wait")])?
+        assert conn.cancel_and_wait("one", 5_000_000_000)
+        assert !conn.is_busy()
+    }
+}
+
+test "ACP stdio isolated proposal filters sessions, validates JSON, enforces overflow, supports CancelToken abort, and leaves main chat connected" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let assert .Some(runtime) = find_js_runtime()
+        let tmp = std.test.TempDir.with_prefix("acp-stdio-prop-")?
+        let root = tmp.path()
+        defer tmp.close_quiet()
+
+        let spec = acp.AdapterSpec { command: runtime.clone(), args: ["-e", fixture_script_proposal()] }
+        let main_conn = Connection.connect(
+            SpawnOptions {
+                spec: spec.clone(),
+                cwd: root.clone(),
+                client: acp.Client.Options.new("Spinal Cut", "1.0"),
+            },
+            [acp.McpServer.stdio("spinal-cut", "/bin/spinal-cut", ["--mcp-stdio"], [])],
+            10_000_000_000,
+            10_000_000_000,
+        )?
+        defer main_conn.close()
+        assert main_conn.supports_images()
+
+        // Isolated multimodal proposal ignores unrelated session NOISE, auto-cancels permissions, and validates JSON object.
+        let proposal_json = propose_json(
+            spec,
+            root,
+            [
+                acp.ContentBlock.text("test"),
+                acp.ContentBlock.image("fixture", "image/png"),
+            ],
+            ProposalOptions {
+                client_info: acp.Implementation { name: "Spinal Cut", version: "1.0" },
+                total_timeout_ns: 15_000_000_000,
+                init_timeout_ns: 10_000_000_000,
+                session_timeout_ns: 10_000_000_000,
+                prompt_timeout_ns: 10_000_000_000,
+            },
+        )?
+        assert proposal_json == "{\"summary\":\"test proposal\"}"
+
+        // Overflowing max_reply_bytes fails explicitly with ReplyTooLarge.
+        let got_overflow = false
+        let _ = {
+            let _ = propose(
+                spec,
+                root,
+                [acp.ContentBlock.text("overflow")],
+                ProposalOptions {
+                    client_info: acp.Implementation { name: "Spinal Cut", version: "1.0" },
+                    max_reply_bytes: 512,
+                    total_timeout_ns: 10_000_000_000,
+                },
+            )?
+            true
+        } catch {
+            ReplyTooLarge { .. } => { got_overflow = true; false },
+            _ => ?,
+        }
+        assert got_overflow
+
+        // Non-JSON reply is rejected by propose_json.
+        let got_bad_json = false
+        let _ = {
+            let _ = propose_json(
+                spec,
+                root,
+                [acp.ContentBlock.text("bad-json")],
+                ProposalOptions {
+                    client_info: acp.Implementation { name: "Spinal Cut", version: "1.0" },
+                    total_timeout_ns: 10_000_000_000,
+                },
+            )?
+            true
+        } catch {
+            ProtocolError { .. } => { got_bad_json = true; false },
+            _ => ?,
+        }
+        assert got_bad_json
+
+        // Valid JSON split around an oversized middle chunk (> max_message_bytes) MUST fail with ProtocolError!
+        let got_split_err = false
+        let _ = {
+            let _ = propose_json(
+                spec,
+                root,
+                [acp.ContentBlock.text("split-oversized")],
+                ProposalOptions {
+                    client_info: acp.Implementation { name: "Spinal Cut", version: "1.0" },
+                    max_message_bytes: 1024,
+                    total_timeout_ns: 10_000_000_000,
+                },
+            )?
+            true
+        } catch {
+            ProtocolError { .. } => { got_split_err = true; false },
+            _ => ?,
+        }
+        assert got_split_err
+
+        // Two ordinary Connection.connect calls automatically receive distinct non-zero generations.
+        let second_conn = Connection.connect(
+            SpawnOptions {
+                spec: spec.clone(),
+                cwd: root.clone(),
+                client: acp.Client.Options.new("Spinal Cut", "1.0"),
+            },
+            [],
+            10_000_000_000,
+            10_000_000_000,
+        )?
+        defer second_conn.close()
+        assert main_conn.generation() != 0 && second_conn.generation() != 0
+        assert main_conn.generation() != second_conn.generation()
+
+        // Cooperative abort via CancelToken cancels an active waiting proposal cleanly.
+        let token = CancelToken.new()
+        defer token.release()
+        let bg_token = token.share()
+        let spawn_res = std.sys.Thread.spawn(move bg_token) { move tok =>
+            let ch = std.sync.Channel.new<u8>(1)
+            defer ch.release()
+            let _ = ch.recv_timeout(250_000_000u64)
+            tok.cancel()
+            tok.release()
+        }
+        match move spawn_res {
+            .Err(std.sys.Thread.SpawnError { arg, .. }) => {
+                arg.release()
+                assert false
+            }
+            .Ok(waiter) => {
+                defer waiter.join()
+                let got_cancelled = false
+                let _ = {
+                    let _ = propose_cancellable(
+                        spec,
+                        root,
+                        [acp.ContentBlock.text("wait")],
+                        ProposalOptions {
+                            client_info: acp.Implementation { name: "Spinal Cut", version: "1.0" },
+                            total_timeout_ns: 10_000_000_000,
+                        },
+                        .Some(token),
+                    )?
+                    true
+                } catch {
+                    Cancelled { .. } => { got_cancelled = true; false },
+                    _ => ?,
+                }
+                assert got_cancelled
+            }
+        }
+
+        // Main session stayed untouched and completes its next prompt cleanly.
+        let (stop, _evs) = main_conn.prompt_collect("session", [acp.ContentBlock.text("inspect")], 10_000_000_000)?
+        assert stop is .EndTurn
+    }
+}
+
+test "ACP stdio enforces write timeout when adapter stops reading stdin and kills surviving grandchildren on close" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let assert .Some(runtime) = find_js_runtime()
+        let tmp = std.test.TempDir.with_prefix("acp-stdio-hard-")?
+        let root = tmp.path()
+        defer tmp.close_quiet()
+
+        // 1. Adapter completes initialize + session/new, then pauses stdin forever.
+        //    A 2 MiB prompt must fail with Timeout instead of blocking indefinitely!
+        let stall_script = r#"const send=m=>console.log(JSON.stringify({jsonrpc:'2.0',...m}));
+let buf='';
+process.stdin.on('data',chunk=>{
+buf+=chunk.toString('utf8');
+for(;;){
+const nl=buf.indexOf('\n');
+if(nl<0)break;
+const line=buf.slice(0,nl);buf=buf.slice(nl+1);
+if(!line.trim())continue;
+const {id,method}=JSON.parse(line);
+if(method==='initialize')send({id,result:{protocolVersion:1,agentInfo:{name:'Stall',version:'1'}}});
+if(method==='session/new'){send({id,result:{sessionId:'s1'}});process.stdin.pause();return;}
+}
+});
+setInterval(()=>{},1000);"#
+        let stall_conn = Connection.connect(
+            SpawnOptions {
+                spec: acp.AdapterSpec { command: runtime.clone(), args: ["-e", stall_script] },
+                cwd: root.clone(),
+                client: acp.Client.Options.new("Spinal Cut", "1.0"),
+            },
+            [],
+            10_000_000_000,
+            10_000_000_000,
+        )?
+        defer stall_conn.close()
+        let big = std.text.repeat("A", 2_000_000)
+        let got_timeout = false
+        let _ = { let _ = stall_conn.prompt_collect("s1", [acp.ContentBlock.text(big)], 300_000_000)?; true } catch {
+            Timeout { .. } => { got_timeout = true; false },
+            _ => ?,
+        }
+        assert got_timeout
+        assert stall_conn.is_closed()
+        assert !stall_conn.is_busy()
+
+        // 2. Adapter spawns a long-lived grandchild, writes its PID to a file, and exits on stdin EOF.
+        //    Connection.close() must still reap/kill the surviving grandchild via process-group abort!
+        if !(std.os.target() is .Windows) {
+            let pid_file = std.path.join_in(std.path.host_flavor(), root, "grandchild.pid")
+            let gc_script = r#"const fs=require('node:fs');
+const {spawn}=require('node:child_process');
+const send=m=>console.log(JSON.stringify({jsonrpc:'2.0',...m}));
+const gc=spawn(process.execPath,['-e','setInterval(()=>{},10000)'],{stdio:'ignore'});
+fs.writeFileSync(process.env.GC_PID_FILE,String(gc.pid));
+(async()=>{
+const rl=(await import('node:readline')).createInterface({input:process.stdin});
+for await(const line of rl){
+const {id,method}=JSON.parse(line);
+if(method==='initialize')send({id,result:{protocolVersion:1,agentInfo:{name:'GC',version:'1'}}});
+if(method==='session/new')send({id,result:{sessionId:'s1'}});
+}
+process.exit(0);
+})();"#
+            let gc_conn = Connection.connect(
+                SpawnOptions {
+                    spec: acp.AdapterSpec { command: runtime.clone(), args: ["-e", gc_script] },
+                    cwd: root.clone(),
+                    env: .Some(["GC_PID_FILE=${pid_file}"]),
+                    client: acp.Client.Options.new("Spinal Cut", "1.0"),
+                },
+                [],
+                10_000_000_000,
+                10_000_000_000,
+            )?
+            gc_conn.close()
+            let pid_txt = std.sys.Fs.read_text(pid_file)?.trim()
+            let gc_pid = std.text.parse_u64(pid_txt)?
+            // Poll briefly for kernel to finalize grandchild death; kill(pid, 0) must fail with ESRCH.
+            let dead = false
+            let ch = std.sync.Channel.new<u8>(1)
+            defer ch.release()
+            for _i in 0..20 {
+                if (try std.sys.Process.kill(gc_pid, 0i32)) is .Err(_) {
+                    dead = true
+                    break
+                }
+                let _ = ch.recv_timeout(25_000_000u64)
+            }
+            assert dead
+        }
+    }
+}
+
+test "ACP stdio reports MissingExecutable and tears down child on version mismatch" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let got_missing = false
+        let ok_spawn = {
+            let c = Connection.spawn(SpawnOptions {
+                spec: acp.AdapterSpec { command: "definitely-nonexistent-acp-adapter-xyz-999" },
+                cwd: "",
+                client: acp.Client.Options.new("Spinal Cut", "1.0"),
+            })?
+            c.close()
+            true
+        } catch {
+            MissingExecutable { .. } => { got_missing = true; false },
+            _ => ?,
+        }
+        assert !ok_spawn && got_missing
+
+        let assert .Some(runtime) = find_js_runtime()
+        let tmp = std.test.TempDir.with_prefix("acp-stdio-ver-")?
+        let root = tmp.path()
+        defer tmp.close_quiet()
+
+        let bad_ver = r#"const send=m=>console.log(JSON.stringify({jsonrpc:'2.0',...m}));
+(async()=>{
+const rl=(await import('node:readline')).createInterface({input:process.stdin});
+for await(const line of rl){
+const {id,method}=JSON.parse(line);
+if(method==='initialize')send({id,result:{protocolVersion:2}});
+}
+})();"#
+        let got_proto = false
+        let ok_ver = {
+            let c = Connection.connect(
+                SpawnOptions {
+                    spec: acp.AdapterSpec { command: runtime, args: ["-e", bad_ver] },
+                    cwd: root,
+                    client: acp.Client.Options.new("Spinal Cut", "1.0"),
+                },
+                [],
+                5_000_000_000,
+                5_000_000_000,
+            )?
+            c.close()
+            true
+        } catch {
+            ProtocolError { .. } => { got_proto = true; false },
+            _ => ?,
+        }
+        assert !ok_ver && got_proto
+    }
+}
+
+test "ACP stdio retired partial write never executes on close, expired prompts never dispatch, and step(0) preserves partial auto-replies" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let assert .Some(runtime) = find_js_runtime()
+        let tmp = std.test.TempDir.with_prefix("acp-stdio-r4-")?
+        let root = tmp.path()
+        defer tmp.close_quiet()
+
+        // 1. Regression for partially written prompt blocked before `}\n` on a 65,536-byte pipe
+        //    with a wrapper process whose child holds stdin: atomic POSIX `<= PIPE_BUF` holdback
+        //    of the final 2 bytes (`}\n`) ensures even a child seeing EOF before group SIGKILL
+        //    only sees truncated invalid JSON and can never execute the prompt.
+        let marker = std.path.join_in(std.path.host_flavor(), root, "executed.flag")
+        let partial_script = r#"const fs=require('node:fs');
+const send=m=>fs.writeSync(1,JSON.stringify({jsonrpc:'2.0',...m})+'\n');
+function readLineSync(){
+const out=[];const b=Buffer.alloc(1);
+for(;;){
+const n=fs.readSync(0,b,0,1,null);
+if(n===0)return null;
+if(b[0]===10)return Buffer.from(out).toString('utf8');
+out.push(b[0]);
+}
+}
+const l1=JSON.parse(readLineSync());
+if(l1.method==='initialize')send({id:l1.id,result:{protocolVersion:1,agentInfo:{name:'Partial',version:'1'}}});
+const l2=JSON.parse(readLineSync());
+if(l2.method==='session/new')send({id:l2.id,result:{sessionId:'s1'}});
+const until=Date.now()+250;
+while(Date.now()<until){}
+const rest=fs.readFileSync(0,'utf8').trim();
+if(rest){
+try{
+const msg=JSON.parse(rest);
+if(msg.method==='session/prompt')fs.writeFileSync(process.env.MARKER_FILE,'ran');
+}catch{}
+}"#
+        let wrapper_script = r#"const {spawnSync}=require('node:child_process');
+spawnSync(process.execPath,['-e',process.env.CHILD_SCRIPT],{stdio:'inherit'});"#
+        {
+            let p_conn = Connection.connect(
+                SpawnOptions {
+                    spec: acp.AdapterSpec { command: runtime.clone(), args: ["-e", wrapper_script] },
+                    cwd: root.clone(),
+                    env: .Some(["MARKER_FILE=${marker}", "CHILD_SCRIPT=${partial_script}"]),
+                    client: acp.Client.Options.new("Spinal Cut", "1.0"),
+                },
+                [],
+                10_000_000_000,
+                10_000_000_000,
+            )?
+            defer p_conn.close()
+            // Exact 65,536-byte JSON body (115-byte envelope + 65,421 'A's), blocking on the 65,537th '\n'.
+            let exact_body = std.text.repeat("A", 65_421)
+            let got_partial_to = false
+            let _ = { let _ = p_conn.prompt_collect("s1", [acp.ContentBlock.text(exact_body)], 100_000_000)?; true } catch {
+                Timeout { .. } => { got_partial_to = true; false },
+                _ => ?,
+            }
+            assert got_partial_to
+            assert p_conn.is_closed()
+        }
+        let ch_wait = std.sync.Channel.new<u8>(1)
+        defer ch_wait.release()
+        let _ = ch_wait.recv_timeout(250_000_000u64)
+        assert !(std.sys.Fs.exists(marker)?)
+
+        // 2. Regression for expired/zero-timeout prompts: must fail Timeout BEFORE writing a single
+        //    byte so the adapter never executes the prompt and the connection stays healthy.
+        let marker2 = std.path.join_in(std.path.host_flavor(), root, "expired.flag")
+        let zero_script = r#"const fs=require('node:fs');
+const send=m=>console.log(JSON.stringify({jsonrpc:'2.0',...m}));
+const rl=require('node:readline').createInterface({input:process.stdin});
+rl.on('line',line=>{
+if(!line.trim())return;
+const msg=JSON.parse(line);
+if(msg.method==='initialize')send({id:msg.id,result:{protocolVersion:1,agentInfo:{name:'Zero',version:'1'}}});
+else if(msg.method==='session/new')send({id:msg.id,result:{sessionId:'s1'}});
+else if(msg.method==='session/prompt'){fs.writeFileSync(process.env.MARKER_FILE,'ran');send({id:msg.id,result:{stopReason:'end_turn'}});}
+});"#
+        {
+            let e_conn = Connection.connect(
+                SpawnOptions {
+                    spec: acp.AdapterSpec { command: runtime.clone(), args: ["-e", zero_script] },
+                    cwd: root.clone(),
+                    env: .Some(["MARKER_FILE=${marker2}"]),
+                    client: acp.Client.Options.new("Spinal Cut", "1.0"),
+                },
+                [],
+                10_000_000_000,
+                10_000_000_000,
+            )?
+            defer e_conn.close()
+            let got_zero1 = false
+            let _ = { let _ = e_conn.prompt_collect("s1", [acp.ContentBlock.text("do-not-run")], 0)?; true } catch {
+                Timeout { .. } => { got_zero1 = true; false },
+                _ => ?,
+            }
+            assert got_zero1
+            let got_zero2 = false
+            let _ = { let _ = e_conn.start_prompt("s1", [acp.ContentBlock.text("do-not-run")], 0)?; true } catch {
+                Timeout { .. } => { got_zero2 = true; false },
+                _ => ?,
+            }
+            assert got_zero2
+            // Positive tiny budget exceeded during encoding must also time out without dispatching.
+            let many_blocks: Vec<acp.ContentBlock> = []
+            for _i in 0..2000 {
+                many_blocks.push(acp.ContentBlock.text("encode-budget-check"))
+            }
+            let got_enc_to = false
+            let _ = { let _ = e_conn.start_prompt("s1", many_blocks, 10_000)?; true } catch {
+                Timeout { .. } => { got_enc_to = true; false },
+                _ => ?,
+            }
+            assert got_enc_to
+            assert !e_conn.is_closed()
+        }
+        let _ = ch_wait.recv_timeout(100_000_000u64)
+        assert !(std.sys.Fs.exists(marker2)?)
+
+        // 3. Regression for step(0) with an 80,000-byte unknown request ID: exceeds a 64 KiB pipe
+        //    so the automatic -32601 reply must flush across multiple step(0) calls WITHOUT retiring
+        //    the healthy connection.
+        let poll0_script = r#"const send=m=>console.log(JSON.stringify({jsonrpc:'2.0',...m}));
+const bigId='x'.repeat(80000);
+const rl=require('node:readline').createInterface({input:process.stdin});
+rl.on('line',line=>{
+if(!line.trim())return;
+const msg=JSON.parse(line);
+if(msg.method==='initialize')send({id:msg.id,result:{protocolVersion:1,agentInfo:{name:'Poll0',version:'1'}}});
+else if(msg.method==='session/new'){
+send({id:msg.id,result:{sessionId:'s1'}});
+send({id:bigId,method:'custom/unknown_method',params:{}});
+} else if(msg.id===bigId&&msg.error&&msg.error.code===-32601){
+send({method:'session/update',params:{sessionId:'s1',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'got-80k-32601'}}}});
+}
+});"#
+        let z_conn = Connection.connect(
+            SpawnOptions {
+                spec: acp.AdapterSpec { command: runtime.clone(), args: ["-e", poll0_script] },
+                cwd: root.clone(),
+                client: acp.Client.Options.new("Spinal Cut", "1.0"),
+            },
+            [],
+            10_000_000_000,
+            10_000_000_000,
+        )?
+        defer z_conn.close()
+        let got_ack = false
+        for _i in 0..300 {
+            match z_conn.step(0)? {
+                .Event { event: .SessionUpdate { update: .AgentMessageChunk { content: .Text { text, .. } }, .. } } if text == "got-80k-32601" => {
+                    got_ack = true
+                    break
+                }
+                .Event { .. } => continue,
+                .Timeout => {
+                    let _ = ch_wait.recv_timeout(10_000_000u64)
+                }
+                _ => break,
+            }
+        }
+        assert got_ack
+        assert !z_conn.is_closed()
+
+        // 4. Exercise write_some_bounded (used on Windows via std.tasks.Tasks cancel scope) on native.
+        let sink_cmd = std.sys.command(runtime)
+        std.sys.arg(mut sink_cmd, "-e")
+        std.sys.arg(mut sink_cmd, "process.stdin.resume();")
+        let sink_child = std.sys.spawn_io(sink_cmd, std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        })?
+        let tok = CancelToken.new()
+        let w_res = write_some_bounded(mut sink_child, "hello\n", 1_000_000_000, .Some(tok))
+        tok.release()
+        sink_child.abort()
+        assert w_res is .Ok(6u64)
+
+        // 5. Regression: aborting an already-transmitted prompt via Connection.abort_request MUST
+        //    retire the connection so a second prompt in the same session cannot start or approve
+        //    a stale permission belonging to the first prompt.
+        let stale_perm_script = r#"const send=m=>console.log(JSON.stringify({jsonrpc:'2.0',...m}));
+const rl=require('node:readline').createInterface({input:process.stdin});
+let prompts=0;
+rl.on('line',line=>{
+if(!line.trim())return;
+const msg=JSON.parse(line);
+if(msg.method==='initialize')send({id:msg.id,result:{protocolVersion:1,agentInfo:{name:'StalePerm',version:'1'}}});
+else if(msg.method==='session/new')send({id:msg.id,result:{sessionId:'s1'}});
+else if(msg.method==='session/prompt'){
+prompts++;
+if(prompts===1){
+setTimeout(()=>send({id:99,method:'session/request_permission',params:{sessionId:'s1',toolCall:{toolCallId:'tc1',title:'FirstPromptTool'},options:[{optionId:'ok',name:'Allow',kind:'allow_once'}]}}),40);
+}
+}
+});"#
+        let a_conn = Connection.connect(
+            SpawnOptions {
+                spec: acp.AdapterSpec { command: runtime, args: ["-e", stale_perm_script] },
+                cwd: root,
+                client: acp.Client.Options.new("Spinal Cut", "1.0"),
+            },
+            [],
+            10_000_000_000,
+            10_000_000_000,
+        )?
+        defer a_conn.close()
+        let req1 = a_conn.start_prompt("s1", [acp.ContentBlock.text("first")], 5_000_000_000)?
+        a_conn.abort_request(req1)
+        assert a_conn.is_closed()
+        let rejected_second = false
+        let _ = { let _ = a_conn.start_prompt("s1", [acp.ContentBlock.text("second")], 5_000_000_000)?; true } catch {
+            acp.InvalidState { .. } | Closed { .. } => { rejected_second = true; false },
+            _ => ?,
+        }
+        assert rejected_second
+    }
+}

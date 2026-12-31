@@ -1,0 +1,528 @@
+/// Browser-safe, `std.Storable` ACP session view, SSE/WS UI event bridge, and Spinal Cut serializers.
+namespace web.acp
+
+/// Default maximum chat entries retained in `SessionView`.
+pub const DEFAULT_MAX_ENTRIES: u64 = 150
+
+/// Default maximum bytes retained in one coalesced chat entry (60 KiB, matching Spinal Cut).
+pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 60_000
+
+/// Default maximum tool activity records retained in `SessionView`.
+pub const DEFAULT_MAX_TOOLS: u64 = 128
+
+/// Default maximum pending permission prompts retained in `SessionView`.
+pub const DEFAULT_MAX_PERMISSIONS: u64 = 64
+
+/// Display role of one chat entry in `SessionView`.
+@derive(Copy, Eq, Show, web.Wire, std.Json)
+pub enum ChatRole {
+    System
+    User
+    Assistant
+    Thought
+    Tool
+    Error
+    Permission
+}
+
+/// Wire role label matching Spinal Cut's chat feed CSS classes.
+pub fn ChatRole.as_str(r: ChatRole) -> str {
+    match r {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+        .Thought => "thought",
+        .Tool => "tool",
+        .Error => "error",
+        .Permission => "permission",
+    }
+}
+
+/// One selectable option in a surfaced `PendingPermission`.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct PermissionChoice {
+    pub option_id: str
+    pub name: str
+    pub kind: str
+}
+
+/// One pending permission prompt awaiting operator action in the UI.
+///
+/// `id` carries the generation-scoped token `"<generation>:<seq>"` so delayed UI clicks from a
+/// prior connection can never authorize a permission on a newer connection.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct PendingPermission {
+    pub id: str
+    pub generation: u64
+    pub seq: u64
+    pub tool_call_id: str
+    pub title: str
+    pub options: Vec<PermissionChoice> = []
+}
+
+/// One entry in the chat transcript.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct ChatEntry {
+    pub role: ChatRole
+    pub text: str
+    pub permission_id: Option<str> = .None
+}
+
+/// Live tool call activity tracked in `SessionView`.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct ToolActivity {
+    pub id: str
+    pub title: str
+    pub kind: str
+    pub status: str
+}
+
+/// Compact director connection and turn status snapshot.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct DirectorStatus {
+    pub online: bool = false
+    pub busy: bool = false
+    pub generation: u64 = 0
+    pub agent: Option<str> = .None
+    pub session_id: Option<str> = .None
+    pub supports_images: bool = false
+    pub pending: Vec<str> = []
+}
+
+/// Serializable UI event envelope suitable for SSE (`web.http`), WebSockets, or `blood-web` islands.
+@derive(Eq, Show, web.Wire, std.Json)
+pub enum UiEvent {
+    Connected { generation: u64, agent: str, session_id: str, supports_images: bool }
+    Disconnected { reason: Option<str> = .None }
+    TurnStarted { user_text: str }
+    AssistantDelta { text: str }
+    ThoughtDelta { text: str }
+    ToolStarted { id: str, title: str, kind: str, status: str }
+    ToolUpdated { id: str, title: Option<str> = .None, status: Option<str> = .None }
+    PermissionRequested { permission: PendingPermission }
+    PermissionResolved { id: str }
+    TurnFinished { stop_reason: str }
+    SystemNote { text: str }
+    Error { message: str, terminal: bool = false }
+    Reset
+}
+
+/// Pure, `std.Storable` (no closures / no fn pointers) ACP chat & status model for `blood-web` islands.
+@derive(Eq, Show, web.Wire, std.Json)
+pub struct SessionView {
+    pub status: DirectorStatus = DirectorStatus {}
+    pub entries: Vec<ChatEntry> = []
+    pub tools: Vec<ToolActivity> = []
+    pub permissions: Vec<PendingPermission> = []
+    pub max_entries: u64 = DEFAULT_MAX_ENTRIES
+    pub max_entry_bytes: u64 = DEFAULT_MAX_ENTRY_BYTES
+    pub max_tools: u64 = DEFAULT_MAX_TOOLS
+    pub max_permissions: u64 = DEFAULT_MAX_PERMISSIONS
+}
+
+/// Creates an empty `SessionView` with default bounds.
+pub fn SessionView.new() -> SessionView {
+    SessionView {}
+}
+
+/// Clears chat entries, tool activity, and pending permissions while preserving bounds.
+pub fn SessionView.reset(mut v: SessionView) {
+    v.entries.clear()
+    v.tools.clear()
+    v.permissions.clear()
+    v.status.busy = false
+    v.status.pending.clear()
+}
+
+/// Applies one `UiEvent` to `v`, coalescing assistant/thought deltas (retaining trailing bytes on
+/// valid UTF-8 boundaries), deduplicating tools/permissions, and clearing stale state on transitions.
+pub fn SessionView.apply(mut v: SessionView, event: UiEvent) {
+    match event {
+        .Connected { generation, agent, session_id, supports_images } => {
+            v.status.online = true
+            v.status.busy = false
+            v.status.generation = generation
+            v.status.agent = .Some(agent.clone())
+            v.status.session_id = .Some(session_id.clone())
+            v.status.supports_images = supports_images
+            v.tools.clear()
+            v.permissions.clear()
+            v.status.pending.clear()
+            push_entry(mut v, .System, "${agent} connected", .None)
+        }
+        .Disconnected { reason } => {
+            v.status.online = false
+            v.status.busy = false
+            v.status.agent = .None
+            v.status.session_id = .None
+            v.status.supports_images = false
+            v.tools.clear()
+            v.permissions.clear()
+            v.status.pending.clear()
+            if reason is .Some(msg) && !msg.is_empty() {
+                push_entry(mut v, .System, msg.clone(), .None)
+            }
+        }
+        .TurnStarted { user_text } => {
+            v.status.busy = true
+            v.permissions.clear()
+            v.status.pending.clear()
+            push_entry(mut v, .User, user_text.clone(), .None)
+        }
+        .AssistantDelta { text } => append_or_push_tail(mut v, .Assistant, text),
+        .ThoughtDelta { text } => append_or_push_tail(mut v, .Thought, text),
+        .ToolStarted { id, title, kind, status } => {
+            let label_raw = if !title.is_empty() {
+                title.clone()
+            } else if !kind.is_empty() {
+                kind.clone()
+            } else {
+                "Tool call"
+            }
+            let label = acp.truncate_utf8_prefix(label_raw, v.max_entry_bytes)
+            let eff_status = if status.is_empty() { "pending" } else { status.clone() }
+            upsert_tool(mut v, ToolActivity {
+                id: id.clone(),
+                title: label.clone(),
+                kind: kind.clone(),
+                status: eff_status,
+            })
+            push_entry(mut v, .Tool, label, .None)
+        }
+        .ToolUpdated { id, title, status } => {
+            for t in mut v.tools {
+                if t.id == id {
+                    if title is .Some(new_title) && !new_title.is_empty() {
+                        t.title = acp.truncate_utf8_prefix(new_title, v.max_entry_bytes)
+                    }
+                    if status is .Some(new_status) && !new_status.is_empty() {
+                        t.status = new_status.clone()
+                    }
+                    break
+                }
+            }
+        }
+        .PermissionRequested { permission } => {
+            let pid = permission.id.clone()
+            if has_permission(v, pid) {
+                return
+            }
+            if v.max_permissions > 0 && v.permissions.len() >= v.max_permissions {
+                return
+            }
+            let raw_title = if permission.title.is_empty() {
+                "Tool permission requested"
+            } else {
+                permission.title.clone()
+            }
+            let title = acp.truncate_utf8_prefix(raw_title, v.max_entry_bytes)
+            v.permissions.push(PendingPermission {
+                id: pid.clone(),
+                generation: permission.generation,
+                seq: permission.seq,
+                tool_call_id: permission.tool_call_id.clone(),
+                title: title.clone(),
+                options: permission.options.clone(),
+            })
+            v.status.pending.push(pid.clone())
+            push_entry(mut v, .Permission, title, .Some(pid))
+        }
+        .PermissionResolved { id } => remove_permission(mut v, id),
+        .TurnFinished { stop_reason } => {
+            v.status.busy = false
+            v.permissions.clear()
+            v.status.pending.clear()
+            if stop_reason != "end_turn" {
+                let note = if stop_reason.is_empty() { "Turn finished" } else { stop_reason.clone() }
+                push_entry(mut v, .System, note, .None)
+            }
+        }
+        .SystemNote { text } => push_entry(mut v, .System, text.clone(), .None),
+        .Error { message, terminal } => {
+            if terminal {
+                v.status.busy = false
+                v.permissions.clear()
+                v.status.pending.clear()
+            }
+            push_entry(mut v, .Error, message.clone(), .None)
+        }
+        .Reset => v.reset(),
+    }
+}
+
+/// Options controlling how `ui_event_from_acp` filters and translates `acp.Event` values.
+@derive(Eq, Show)
+pub struct BridgeOptions {
+    /// Only forward session-scoped events matching `expected_session_id` (when `.Some`).
+    pub expected_session_id: Option<str> = .None
+    /// Active prompt request ID; failures on this request set `Error { terminal: true }`.
+    pub active_prompt: Option<acp.RequestId> = .None
+    /// Whether to forward `agent_thought_chunk` deltas (defaults to `false`, matching Spinal Cut).
+    pub include_thoughts: bool = false
+}
+
+/// Translates a server-side `acp.Event` into a browser-ready `UiEvent` using `options`.
+pub fn ui_event_from_acp(
+    event: acp.Event,
+    options: BridgeOptions = BridgeOptions {},
+) -> Option<UiEvent> {
+    match event {
+        .SessionUpdate { session_id, update } => {
+            if !session_matches(options.expected_session_id, session_id) {
+                return .None
+            }
+            match update {
+                .AgentMessageChunk { content: .Text { text }, .. } => {
+                    .Some(.AssistantDelta { text: text.clone() })
+                }
+                .AgentThoughtChunk { content: .Text { text }, .. } => {
+                    if options.include_thoughts {
+                        .Some(.ThoughtDelta { text: text.clone() })
+                    } else {
+                        .None
+                    }
+                }
+                .ToolCall { call } => {
+                    let kind_str = if call.kind is .Some(k) { k.as_str() } else { "other" }
+                    let status_str = if call.status is .Some(s) { s.as_str() } else { "pending" }
+                    .Some(.ToolStarted {
+                        id: call.tool_call_id.clone(),
+                        title: call.title.clone(),
+                        kind: kind_str,
+                        status: status_str,
+                    })
+                }
+                .ToolCallUpdate { update: upd } => {
+                    let status_str: Option<str> = if upd.status is .Some(s) {
+                        .Some(s.as_str())
+                    } else {
+                        .None
+                    }
+                    .Some(.ToolUpdated {
+                        id: upd.tool_call_id.clone(),
+                        title: upd.title.clone(),
+                        status: status_str,
+                    })
+                }
+                _ => .None,
+            }
+        }
+        .PermissionRequested { id, request } => {
+            if !session_matches(options.expected_session_id, request.session_id) {
+                return .None
+            }
+            let title = request.tool_call.title.clone() ?? "Tool permission requested"
+            let options_out: Vec<PermissionChoice> = []
+            for opt in request.options {
+                options_out.push(PermissionChoice {
+                    option_id: opt.option_id.clone(),
+                    name: opt.name.clone(),
+                    kind: opt.kind.as_str(),
+                })
+            }
+            .Some(.PermissionRequested {
+                permission: PendingPermission {
+                    id: id.encode_token(),
+                    generation: id.generation(),
+                    seq: id.seq(),
+                    tool_call_id: request.tool_call.tool_call_id.clone(),
+                    title,
+                    options: move options_out,
+                },
+            })
+        }
+        .PermissionCancelled { id, session_id } => {
+            if !session_matches(options.expected_session_id, session_id) {
+                return .None
+            }
+            .Some(.PermissionResolved { id: id.encode_token() })
+        }
+        .PromptFinished { session_id, stop_reason, .. } => {
+            if !session_matches(options.expected_session_id, session_id) {
+                return .None
+            }
+            .Some(.TurnFinished { stop_reason: stop_reason.as_str() })
+        }
+        .RequestFailed { request, error } => {
+            let terminal = options.active_prompt == .Some(request)
+            .Some(.Error { message: error.message.clone(), terminal })
+        }
+        .ResponseDecodeError { request, message } => {
+            let terminal = options.active_prompt == .Some(request)
+            .Some(.Error { message: message.clone(), terminal })
+        }
+        .ProtocolError { message } => {
+            .Some(.Error { message: message.clone(), terminal: false })
+        }
+        _ => .None,
+    }
+}
+
+/// Encodes `status` in Spinal Cut's exact frontend JSON schema (`online`, `busy`, `agent`, `pending`).
+pub fn encode_spinal_status_json(status: DirectorStatus) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("online", status.online)
+        w.field_bool("busy", status.busy)
+        match status.agent {
+            .Some(a) => w.field_str("agent", a),
+            .None => w.field_null("agent"),
+        }
+        w.field_array("pending") { mut w =>
+            for pid in status.pending {
+                w.str(pid)
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Encodes a `UiEvent` as a Spinal Cut chat SSE payload (`{role, text, id?, options?}` with
+/// camelCase `optionId`), returning `.None` for non-chat lifecycle updates.
+pub fn encode_spinal_chat_payload_json(event: UiEvent) -> Option<str> {
+    match event {
+        .Connected { agent, .. } => .Some(encode_simple_chat("system", "${agent} connected")),
+        .TurnStarted { user_text } => .Some(encode_simple_chat("user", user_text)),
+        .AssistantDelta { text } => .Some(encode_simple_chat("assistant", text)),
+        .ThoughtDelta { text } => .Some(encode_simple_chat("thought", text)),
+        .ToolStarted { title, kind, .. } => {
+            let label = if !title.is_empty() { title } else if !kind.is_empty() { kind } else { "Tool call" }
+            .Some(encode_simple_chat("tool", label))
+        }
+        .SystemNote { text } => .Some(encode_simple_chat("system", text)),
+        .Error { message, .. } => .Some(encode_simple_chat("error", message)),
+        .PermissionRequested { permission } => {
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_str("role", "permission")
+                w.field_str("text", if permission.title.is_empty() { "Tool permission requested" } else { permission.title })
+                w.field_str("id", permission.id)
+                w.field_array("options") { mut w =>
+                    for opt in permission.options {
+                        w.object { mut w =>
+                            w.field_str("optionId", opt.option_id)
+                            w.field_str("name", opt.name)
+                            w.field_str("kind", opt.kind)
+                        }
+                    }
+                }
+            }
+            .Some(w.finish())
+        }
+        _ => .None,
+    }
+}
+
+priv fn encode_simple_chat(role: str, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("role", role)
+        w.field_str("text", text)
+    }
+    w.finish()
+}
+
+priv fn session_matches(expected: Option<str>, actual: str) -> bool {
+    match expected {
+        .Some(want) => want == actual,
+        .None => true,
+    }
+}
+
+priv fn append_or_push_tail(mut v: SessionView, role: ChatRole, delta: str) {
+    let cap = v.max_entry_bytes
+    if !v.entries.is_empty() {
+        let last_idx = v.entries.len() - 1
+        if v.entries[last_idx].role == role {
+            let combined = v.entries[last_idx].text.clone()
+            combined.push(delta)
+            v.entries[last_idx].text = acp.truncate_utf8_suffix(combined, cap)
+            return
+        }
+    }
+    push_entry(mut v, role, acp.truncate_utf8_suffix(delta, cap), .None)
+}
+
+priv fn push_entry(mut v: SessionView, role: ChatRole, move text: str, permission_id: Option<str>) {
+    let cap = v.max_entry_bytes
+    let body = if text.len() > cap { acp.truncate_utf8_suffix(text, cap) } else { text }
+    v.entries.push(ChatEntry { role, text: body, permission_id: permission_id.clone() })
+    if v.max_entries > 0 && v.entries.len() > v.max_entries {
+        let drop_count = v.entries.len() - v.max_entries
+        let kept = Vec.with_capacity<ChatEntry>(v.max_entries)
+        let old = std.mem.replace<Vec<ChatEntry>>(mut v.entries, [])
+        let idx: u64 = 0
+        for item in move old {
+            if idx >= drop_count {
+                kept.push(move item)
+            }
+            idx += 1
+        }
+        v.entries = move kept
+    }
+}
+
+priv fn upsert_tool(mut v: SessionView, move tool: ToolActivity) {
+    for t in mut v.tools {
+        if t.id == tool.id {
+            t.title = tool.title
+            t.kind = tool.kind
+            t.status = tool.status
+            return
+        }
+    }
+    v.tools.push(move tool)
+    if v.max_tools > 0 && v.tools.len() > v.max_tools {
+        let drop_count = v.tools.len() - v.max_tools
+        let kept = Vec.with_capacity<ToolActivity>(v.max_tools)
+        let old = std.mem.replace<Vec<ToolActivity>>(mut v.tools, [])
+        let idx: u64 = 0
+        for item in move old {
+            if idx >= drop_count {
+                kept.push(move item)
+            }
+            idx += 1
+        }
+        v.tools = move kept
+    }
+}
+
+/// Zero-capability freestanding entry smoke-testing `acp` + `web.acp` for `wasm32` IR verification.
+pub fn wasm_smoke_entry() -> u8 {
+    let .Ok(client) = try acp.Client.new(acp.Client.Options.new("Spinal Cut", "1.0")) else { return 1u8 }
+    let init_opt: Option<acp.RequestId> = try client.send_initialize()
+    if init_opt is .None { return 2u8 }
+    let view = SessionView.new()
+    view.apply(.Connected { generation: 1, agent: "Smoke", session_id: "s1", supports_images: true })
+    let wout = web.WireOut.new()
+    web.Wire.put(view, mut wout)
+    let win = web.WireIn.from_vec(wout.into_vec())
+    let .Ok(decoded) = try web.Wire.take<SessionView>(mut win) else { return 3u8 }
+    if decoded.status.online { 0u8 } else { 4u8 }
+}
+
+priv fn has_permission(v: SessionView, id: str) -> bool {
+    for p in v.permissions {
+        if p.id == id { return true }
+    }
+    false
+}
+
+priv fn remove_permission(mut v: SessionView, id: str) {
+    let kept_p: Vec<PendingPermission> = []
+    let old_p = std.mem.replace<Vec<PendingPermission>>(mut v.permissions, [])
+    for p in move old_p {
+        if p.id != id {
+            kept_p.push(move p)
+        }
+    }
+    v.permissions = move kept_p
+    let kept_ids: Vec<str> = []
+    let old_ids = std.mem.replace<Vec<str>>(mut v.status.pending, [])
+    for pid in move old_ids {
+        if pid != id {
+            kept_ids.push(move pid)
+        }
+    }
+    v.status.pending = move kept_ids
+}

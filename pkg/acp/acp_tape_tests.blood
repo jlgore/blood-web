@@ -1,0 +1,261 @@
+/// Native `std.Tape` property-based and fuzz tests for `pkg/acp`.
+namespace acp
+
+priv fn draw_safe_line(mut t: std.Tape, max_len: u64) -> str {
+    let raw = t.ascii(max_len)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let bytes: [u8] = raw
+    let has_non_ws = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '\r' || b == '\n' {
+            out.push_byte('_')
+            has_non_ws = true
+        } else {
+            if b != ' ' && b != '\t' {
+                has_non_ws = true
+            }
+            out.push_byte(b)
+        }
+    }
+    if !has_non_ws {
+        out.push_byte('x')
+    }
+    out.into_str_lossy()
+}
+
+test "tape: LineFramer preserves exact lines across arbitrary chunk splits and resyncs after overlong lines" (_seed: u64, mut t: std.Tape) {
+    let limit = t.uint_span(8u64, 64u64)
+    let framer = LineFramer.new(limit)?
+    let expected: Vec<str> = []
+    let stream = std.bytes.Bytes.new()
+    let n_items = t.uint_span(1u64, 12u64)
+    let expected_too_long = 0u64
+
+    for _i in 0..n_items {
+        let choice = t.pick(5u64)
+        if choice == 0u64 {
+            // Blank line (spaces/tabs only) should be skipped.
+            stream.push_bytes("  \t ")
+            if t.bool() { stream.push_byte('\r') }
+            stream.push_byte('\n')
+        } else if choice == 1u64 {
+            // Overlong line (> limit) should yield TooLong and cleanly resync.
+            let over_len = limit + t.uint_span(1u64, 16u64)
+            let over = std.text.repeat("Z", over_len)
+            stream.push_bytes(over)
+            if t.bool() { stream.push_byte('\r') }
+            stream.push_byte('\n')
+            expected_too_long += 1u64
+        } else {
+            let line = draw_safe_line(mut t, limit)
+            expected.push(line.clone())
+            stream.push_bytes(line)
+            if t.bool() { stream.push_byte('\r') }
+            stream.push_byte('\n')
+        }
+    }
+
+    let got: Vec<str> = []
+    let got_too_long = 0u64
+    let out = std.bytes.Bytes.new()
+    let raw = stream.view_of()
+    let pos = 0u64
+    while pos < raw.len() {
+        let rem = raw.len() - pos
+        let step_len = t.uint_span(1u64, if rem < 17u64 { rem } else { 17u64 })
+        let sub_pos = pos
+        let sub_end = pos + step_len
+        while sub_pos < sub_end {
+            match framer.feed(raw[sub_pos..sub_end], mut out) {
+                .Line(consumed) => {
+                    sub_pos += consumed
+                    got.push(std.text.from_utf8_lossy(out.view_of()))
+                }
+                .TooLong(consumed) => {
+                    sub_pos += consumed
+                    got_too_long += 1u64
+                }
+                .NeedMore => {
+                    sub_pos = sub_end
+                }
+            }
+        }
+        pos = sub_end
+    }
+    assert framer.finish_into(mut out) is .Empty
+    assert got == expected
+    assert got_too_long == expected_too_long
+}
+
+test "tape: PermissionId token round-trip and UTF-8 truncation invariants" (_seed: u64, mut t: std.Tape) {
+    let gen = t.uint_span(0u64, std.u64.MAX)
+    let seq = t.uint_span(0u64, std.u64.MAX)
+    let id = PermissionId.new(gen, seq)
+    let tok = id.encode_token()
+    assert PermissionId.parse_token(tok) == .Some(id)
+
+    let text = t.utf8(64u64)
+    let cap = t.uint_span(0u64, 72u64)
+    let pre = truncate_utf8_prefix(text, cap)
+    let suf = truncate_utf8_suffix(text, cap)
+    assert pre.len() <= cap
+    assert suf.len() <= cap
+    assert text.starts_with(pre)
+    assert text.ends_with(suf)
+    assert (try std.text.from_utf8_slice(pre)) is .Ok(_)
+    assert (try std.text.from_utf8_slice(suf)) is .Ok(_)
+}
+
+test "tape: ACP codecs round-trip newline-free and arbitrary inbound bytes never trap Client or Agent" (_seed: u64, mut t: std.Tape) {
+    let caps = ClientCapabilities {
+        fs: FileSystemCapabilities {
+            read_text_file: t.bool(),
+            write_text_file: t.bool(),
+        },
+        terminal: t.bool(),
+        config_options_boolean: t.bool(),
+    }
+    let init_req = InitializeRequest {
+        protocol_version: PROTOCOL_VERSION,
+        client_capabilities: caps,
+        client_info: .Some(Implementation { name: t.utf8(16u64), version: t.ascii(8u64) }),
+    }
+    let init_json = encode_initialize_request(init_req)
+    assert !has_embedded_newline(init_json)
+    assert decode_initialize_request(init_json)? == init_req
+
+    let cfg_val: ConfigOptionValue = if t.bool() {
+        .Bool { value: t.bool() }
+    } else {
+        .Select { value: t.utf8(16u64) }
+    }
+    let cfg_req = SetSessionConfigOptionRequest {
+        session_id: draw_safe_line(mut t, 16u64),
+        config_id: draw_safe_line(mut t, 16u64),
+        value: move cfg_val,
+    }
+    let cfg_json = encode_set_session_config_option_request(cfg_req)
+    assert !has_embedded_newline(cfg_json)
+    assert decode_set_session_config_option_request(cfg_json)? == cfg_req
+
+    // Arbitrary junk bytes fed into Client and Agent must never trap and never emit CR/LF frames.
+    let client = Client.new(Client.Options.new("Fuzz", "1.0"))?
+    let agent = Agent.new(Agent.Options.new("Fuzz", "1.0"))?
+    for _i in 0..8 {
+        let junk = t.bytes(64u64)
+        let _ = client.feed(junk)
+        for frame in move client.take_outbound() {
+            assert !has_embedded_newline(frame.bytes.view_of())
+        }
+        let _ = agent.feed(junk)
+        for frame in move agent.take_outbound() {
+            assert !has_embedded_newline(frame.bytes.view_of())
+        }
+    }
+}
+
+test "tape: Client <-> Agent stateful random walk preserves protocol and OnceOnly invariants" (_seed: u64, mut t: std.Tape) {
+    let c_opts = Client.Options.new("Spinal Cut", "1.0")
+    c_opts.generation = t.uint_span(2u64, 999u64)
+    c_opts.permission_filter = .OnceOnly
+    let client = Client.new(move c_opts)?
+    let a_opts = Agent.Options.new("TapeAgent", "1.0")
+    a_opts.capabilities = AgentCapabilities { load_session: true, prompt: PromptCapabilities { image: true } }
+    let agent = Agent.new(move a_opts)?
+
+    let _ = client.send_initialize()?
+    let _ = pump_client_to_agent(mut client, mut agent)
+    let _ = pump_agent_to_client(mut agent, mut client)
+    assert client.is_ready()
+
+    let _ = client.send_session_new(NewSessionRequest { cwd: "/tmp/tape", mcp_servers: [] })?
+    let init_evs = pump_client_to_agent(mut client, mut agent)
+    let .NewSession { call: s_call, .. } = init_evs.remove(0)? else { assert false; return }
+    let _ = agent.reply_new_session(s_call, NewSessionResponse { session_id: "s1" })?
+    let _ = pump_agent_to_client(mut agent, mut client)
+
+    let active_call: Option<AgentCallId> = .None
+    let live_perms: Vec<PermissionId> = []
+    let steps = t.uint_span(10u64, 40u64)
+    for _step in 0..steps {
+        match t.pick(7u64) {
+            0u64 => {
+                if !client.is_busy() {
+                    let _ = client.send_prompt("s1", [ContentBlock.text(t.utf8(16u64))])?
+                    for ev in move pump_client_to_agent(mut client, mut agent) {
+                        if ev is .Prompt { call, .. } {
+                            active_call = .Some(call)
+                        }
+                    }
+                }
+            }
+            1u64 => {
+                agent.notify_update("s1", .AgentMessageChunk { content: ContentBlock.text(t.utf8(16u64)) })?
+                let _ = pump_agent_to_client(mut agent, mut client)
+            }
+            2u64 => {
+                let opts: Vec<PermissionOption> = match t.pick(3u64) {
+                    0u64 => [PermissionOption { option_id: "ok", name: "Allow", kind: .AllowOnce }],
+                    1u64 => [PermissionOption { option_id: "always", name: "Always", kind: .AllowAlways }],
+                    _ => [
+                        PermissionOption { option_id: "ok", name: "Allow", kind: .AllowOnce },
+                        PermissionOption { option_id: "always", name: "Always", kind: .AllowAlways },
+                    ],
+                }
+                let _ = agent.request_permission(RequestPermissionRequest {
+                    session_id: "s1",
+                    tool_call: ToolCallUpdate { tool_call_id: "tc" },
+                    options: move opts,
+                })?
+                for ev in move pump_agent_to_client(mut agent, mut client) {
+                    if ev is .PermissionRequested { id, request } {
+                        for opt in request.options {
+                            assert opt.kind.is_once()
+                        }
+                        assert id.generation() == client.generation()
+                        live_perms.push(id)
+                    }
+                }
+                let _ = pump_client_to_agent(mut client, mut agent)
+            }
+            3u64 => {
+                if !live_perms.is_empty() {
+                    let pid = live_perms.remove(0)?
+                    // Prior generation must always be rejected!
+                    let stale = PermissionId.new(pid.generation() - 1u64, pid.seq())
+                    assert client.select_permission(stale, .Some("ok")) is .Unknown
+                    let _ = client.select_permission(pid, if t.bool() { .Some("ok") } else { .None })
+                    let _ = pump_client_to_agent(mut client, mut agent)
+                }
+            }
+            4u64 => {
+                if client.is_busy() {
+                    client.send_cancel("s1")?
+                    assert client.is_cancelling()
+                    assert client.pending_permission_count() == 0
+                    live_perms.clear()
+                    let _ = pump_client_to_agent(mut client, mut agent)
+                }
+            }
+            5u64 => {
+                if active_call is .Some(call) {
+                    let reason: StopReason = if client.is_cancelling() { .Cancelled } else { .EndTurn }
+                    let _ = agent.reply_prompt(call, reason)?
+                    active_call = .None
+                    live_perms.clear()
+                    let _ = pump_agent_to_client(mut agent, mut client)
+                    let _ = pump_client_to_agent(mut client, mut agent)
+                    assert !client.is_busy()
+                    assert client.pending_permission_count() == 0
+                }
+            }
+            _ => {
+                assert client.pending_permission_count() == client.pending_permission_ids().len()
+                if !client.is_busy() {
+                    assert client.pending_permission_count() == 0
+                }
+            }
+        }
+    }
+}

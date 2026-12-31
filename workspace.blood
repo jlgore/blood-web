@@ -5,12 +5,16 @@
 Workspace {
     toolchain: "0.0.28"
     members: [
+        "pkg/acp",
+        "pkg/acp/stdio",
+        "pkg/acp/tear_driver",
         "pkg/sync",
         "pkg/sync/sql",
         "pkg/web",
         "pkg/web/slots",
         "pkg/web/ui",
         "pkg/web/runtime",
+        "pkg/web/acp",
         "pkg/web/sync",
         "pkg/web/auth",
         "pkg/web/auth/sql",

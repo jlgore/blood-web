@@ -1,0 +1,79 @@
+/// Windows bounded overlapped stdin write helper using Blood's `std.tasks.Tasks` cancel scope.
+///
+/// On Windows, `IoChild.write_some` awaits one overlapped pipe chunk in `win_pipe_write_all`,
+/// which polls `std.rt.cancel_scope_state()` every 20 ms and immediately runs
+/// `cancel_and_drain_pipe` (`CancelIoEx`) when cancelled — even when child descendants inherited
+/// the stdin read handle and `SpawnOptions.process_timeout_ns == 0`.
+namespace acp.stdio
+
+priv fn write_some_bounded(
+    mut child: std.sys.IoChild,
+    slice: [u8],
+    budget_ns: u64,
+    cancel: Option<view CancelToken>,
+) -> std.Result<u64, std.sys.IoError> needs { std.tasks.Tasks } {
+    match cancel {
+        .Some(c) => write_some_bounded_source(mut child, slice, budget_ns, c.source),
+        .None => write_some_bounded_timer(mut child, slice, budget_ns),
+    }
+}
+
+priv fn write_some_bounded_source(
+    mut child: std.sys.IoChild,
+    slice: [u8],
+    budget_ns: u64,
+    source: std.tasks.CancelSource,
+) -> std.Result<u64, std.sys.IoError> needs { std.tasks.Tasks } {
+    scope {
+        let tok = std.tasks.scope_token()
+        let done = std.sync.WaitFlag.new()
+        let watcher = fork {
+            let elapsed = 0u64
+            loop {
+                if done.is_set() {
+                    break
+                }
+                if source.is_cancelled() {
+                    tok.cancel()
+                    break
+                }
+                if elapsed >= budget_ns {
+                    tok.cancel()
+                    break
+                }
+                let rem = budget_ns - elapsed
+                let step = if rem < POLL_SLICE_NS { rem } else { POLL_SLICE_NS }
+                if done.wait_timeout(step) {
+                    break
+                }
+                elapsed += step
+            }
+        }
+        let res = try child.write_some(slice)
+        done.notify_all()
+        let _ = watcher.join_ok()
+        done.close()
+        res
+    }
+}
+
+priv fn write_some_bounded_timer(
+    mut child: std.sys.IoChild,
+    slice: [u8],
+    budget_ns: u64,
+) -> std.Result<u64, std.sys.IoError> needs { std.tasks.Tasks } {
+    scope {
+        let tok = std.tasks.scope_token()
+        let done = std.sync.WaitFlag.new()
+        let watcher = fork {
+            if !done.wait_timeout(budget_ns) {
+                tok.cancel()
+            }
+        }
+        let res = try child.write_some(slice)
+        done.notify_all()
+        let _ = watcher.join_ok()
+        done.close()
+        res
+    }
+}

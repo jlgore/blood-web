@@ -1,0 +1,638 @@
+/// Bidirectional NDJSON stdio subprocess `Connection` with deadline-aware incremental I/O.
+namespace acp.stdio
+
+/// Poll slice duration while waiting on timed reads/writes (10 ms).
+priv const POLL_SLICE_NS: u64 = 10_000_000
+
+/// Bounded flush budget used by `Connection.close()` before closing stdin (50 ms).
+priv const CLOSE_FLUSH_BUDGET_NS: u64 = 50_000_000
+
+/// Maximum non-matching events preserved in `Connection.deferred_events` before returning an overflow error.
+priv const MAX_DEFERRED_EVENTS: u64 = 1024
+
+/// Maximum bytes passed to a single Windows `write_some` call so deadlines/cancels re-check frequently.
+priv const WIN_WRITE_CHUNK_BYTES: u64 = 4_096
+
+/// POSIX minimum atomic pipe write size (`PIPE_BUF`). Holding back the final 2 bytes (`}\n`)
+/// whenever more than `POSIX_PIPE_BUF_BYTES` remain guarantees the closing `}` and `\n` are
+/// committed atomically together, so backpressure/EOF can never leave an executable JSON frame
+/// minus its newline in the pipe.
+priv const POSIX_PIPE_BUF_BYTES: u64 = 512
+
+/// Bounded per-chunk backpressure tolerance for Windows `FlushMode.Poll` writes (250 ms).
+/// Blood 0.0.28's Windows `IoChild.write_some` has no non-blocking `WouldBlock` mode and discards
+/// completion byte counts on `CancelIoEx`, so `Poll` allows transient backpressure up to 250 ms
+/// (still immediately interruptible via `CancelToken`) before cancelling and retiring.
+priv const WIN_POLL_WRITE_BUDGET_NS: u64 = 250_000_000
+
+priv enum PendingFlushFailure {
+    Closed { err: Closed }
+    Cancelled { err: Cancelled }
+    Timeout { err: Timeout }
+    EmbeddedNewline { err: EmbeddedNewline }
+    IoFailure { err: IoFailure }
+}
+
+/// Bidirectional NDJSON stdio connection to an ACP v1 agent subprocess.
+///
+/// Linear: must be consumed via `Connection.close` so child process groups are never leaked.
+pub linear struct Connection {
+    priv child: std.sys.IoChild
+    priv client: acp.Client
+    priv framer: acp.LineFramer
+    priv read_buf: std.bytes.Bytes
+    priv read_pos: u64
+    priv line_buf: std.bytes.Bytes
+    priv write_buf: std.bytes.Bytes
+    priv write_pos: u64
+    priv write_partial: bool
+    priv write_request_id: Option<acp.RequestId>
+    priv pending_out: std.VecDeque<acp.Outbound>
+    priv deferred_events: std.VecDeque<acp.Event>
+    priv pending_eof: bool
+    priv pending_error: Option<PendingFlushFailure>
+    priv retired: bool
+    priv closed: bool
+}
+
+/// Resolves `options.spec.command`, spawns the ACP adapter subprocess, and returns a `Connection`.
+///
+/// When `options.client.generation == 0` (the default), automatically assigns a unique non-zero
+/// generation combining monotonic clock time and the spawned child PID so reconnects cannot
+/// collide on permission tokens even without caller-managed counters.
+pub fn Connection.spawn(
+    move options: SpawnOptions,
+) -> Connection needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { MissingExecutable, SpawnError, acp.InvalidConfig } {
+    let .Some(bin) = resolve_executable(options.spec.command) else {
+        fail MissingExecutable {
+            command: options.spec.command.clone(),
+            message: "${options.spec.command} is missing; install the agent or its ACP adapter first",
+        }
+    }
+    let cmd = std.sys.command(bin)
+    for a in options.spec.args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !options.cwd.is_empty() {
+        std.sys.in_dir(mut cmd, options.cwd)
+    }
+    if options.env is .Some(env_list) {
+        cmd.env = .Some(env_list)
+    }
+    if options.process_timeout_ns > 0 {
+        std.sys.timeout(mut cmd, options.process_timeout_ns)
+    }
+    let stderr_stream: std.sys.Stream = match options.stderr {
+        .Null => .Null,
+        .Inherit => .Inherit,
+        .File { path, append } => .File { path, append },
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: stderr_stream,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+        std.sys.IoError { kind, path } => fail SpawnError {
+            message: "failed to spawn ${path}: ${kind.message()}",
+        },
+    }
+    let client_opts = options.client
+    if client_opts.generation == 0 {
+        let now = std.sys.Clock.now()
+        let pid = child.pid().to_u64()
+        client_opts.generation = ((now << 16) ^ pid) | 1u64
+    }
+    let client_res = try acp.Client.new(move client_opts)
+    let client = match move client_res {
+        .Ok(c) => move c,
+        .Err(err) => {
+            child.abort()
+            fail err
+        }
+    }
+    let framer_res = try acp.LineFramer.new(client.max_message_bytes())
+    let framer = match move framer_res {
+        .Ok(f) => move f,
+        .Err(err) => {
+            child.abort()
+            fail err
+        }
+    }
+    Connection {
+        child: move child,
+        client,
+        framer,
+        read_buf: std.bytes.Bytes.new(),
+        read_pos: 0,
+        line_buf: std.bytes.Bytes.new(),
+        write_buf: std.bytes.Bytes.new(),
+        write_pos: 0,
+        write_partial: false,
+        write_request_id: .None,
+        pending_out: std.VecDeque.new<acp.Outbound>(),
+        deferred_events: std.VecDeque.new<acp.Event>(),
+        pending_eof: false,
+        pending_error: .None,
+        retired: false,
+        closed: false,
+    }
+}
+
+pub fn Connection.is_closed(conn: Connection) -> bool { conn.closed }
+pub fn Connection.is_ready(conn: Connection) -> bool { !conn.closed && conn.client.is_ready() }
+pub fn Connection.is_busy(conn: Connection) -> bool { !conn.closed && conn.client.is_busy() }
+pub fn Connection.is_cancelling(conn: Connection) -> bool { !conn.closed && conn.client.is_cancelling() }
+pub fn Connection.generation(conn: Connection) -> u64 { conn.client.generation() }
+pub fn Connection.supports_images(conn: Connection) -> bool { conn.client.supports_images() }
+pub fn Connection.supports_audio(conn: Connection) -> bool { conn.client.supports_audio() }
+pub fn Connection.supports_embedded_context(conn: Connection) -> bool { conn.client.supports_embedded_context() }
+pub fn Connection.supports_load_session(conn: Connection) -> bool { conn.client.supports_load_session() }
+pub fn Connection.agent_capabilities(conn: Connection) -> acp.AgentCapabilities { conn.client.agent_capabilities() }
+pub fn Connection.agent_display_name(conn: Connection, fallback: str) -> str { conn.client.agent_display_name(fallback) }
+pub fn Connection.active_session_id(conn: Connection) -> Option<str> { conn.client.active_session_id() }
+pub fn Connection.active_prompt_session_id(conn: Connection) -> Option<str> { conn.client.active_prompt_session_id() }
+pub fn Connection.pending_permission_ids(conn: Connection) -> Vec<acp.PermissionId> { conn.client.pending_permission_ids() }
+pub fn Connection.has_pending_writes(conn: Connection) -> bool {
+    conn.client.has_outbound() || !conn.pending_out.is_empty() || conn.write_pos < conn.write_buf.len()
+}
+
+@derive(Copy, Eq)
+priv enum FlushMode {
+    /// Strict deadline-enforced write for outbound requests/replies: never dispatches on an
+    /// already-expired deadline, and retires the connection if the deadline expires mid-frame.
+    Strict
+    /// Non-destructive polling pump used by `step_transport` for automatic replies: always
+    /// attempts at least one chunk write and preserves any partial reply across subsequent steps
+    /// without retiring a healthy connection.
+    Poll
+}
+
+/// Drains `acp.Client` outbound frames and performs incremental deadline-bounded writes until all
+/// bytes are written, `deadline_ns` is reached, or `cancel` is triggered.
+///
+/// Checks `deadline_ns` and `cancel` BEFORE staging or writing any bytes so expired deadlines
+/// never dispatch new requests, checks on every chunk (not only on `WouldBlock`), and drains
+/// stdout into `read_buf` on `WouldBlock` to prevent full-duplex pipe deadlocks. On Windows,
+/// runs each chunked overlapped `IoChild.write_some` inside a `std.tasks.Tasks` cancel scope
+/// so stalled pipe writes cancel via `CancelIoEx` (`EINTR`) even if descendants inherited stdin
+/// and `SpawnOptions.process_timeout_ns == 0`.
+pub fn Connection.flush_until(
+    mut conn: Connection,
+    deadline_ns: u64,
+    cancel: Option<view CancelToken> = .None,
+) needs { std.sys.Clock, std.tasks.Tasks } fails { Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    flush_with_mode(mut conn, deadline_ns, cancel, .Strict)?
+}
+
+priv fn flush_with_mode(
+    mut conn: Connection,
+    deadline_ns: u64,
+    cancel: Option<view CancelToken>,
+    mode: FlushMode,
+) needs { std.sys.Clock, std.tasks.Tasks } fails { Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    if conn.closed {
+        fail Closed { message: "ACP connection is closed" }
+    }
+    if is_token_cancelled(cancel) {
+        fail Cancelled { message: "ACP write cancelled" }
+    }
+    if mode is .Strict && std.sys.Clock.now() >= deadline_ns {
+        if conn.write_partial {
+            retire_connection(mut conn)
+        }
+        fail Timeout { message: "ACP stdin write timed out" }
+    }
+    drain_client_outbound(mut conn)?
+    let attempted_once = false
+    loop {
+        if conn.write_pos >= conn.write_buf.len() {
+            conn.write_buf.clear()
+            conn.write_pos = 0
+            conn.write_partial = false
+            conn.write_request_id = .None
+            let .Some(frame) = conn.pending_out.pop_front() else {
+                return
+            }
+            let bytes = frame.bytes.view_of()
+            conn.write_buf.reserve(bytes.len() + 1)
+            conn.write_buf.push_bytes(bytes)
+            conn.write_buf.push_byte('\n')
+            conn.write_request_id = frame.request_id
+        }
+        if is_token_cancelled(cancel) {
+            if conn.write_partial {
+                retire_connection(mut conn)
+            }
+            fail Cancelled { message: "ACP write cancelled" }
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            match mode {
+                .Strict => {
+                    if conn.write_partial {
+                        retire_connection(mut conn)
+                    }
+                    fail Timeout { message: "ACP stdin write timed out" }
+                }
+                .Poll => {
+                    if attempted_once {
+                        // Preserve any partially written automatic reply for subsequent step() calls.
+                        return
+                    }
+                }
+            }
+        }
+        attempted_once = true
+        let rem_bytes = conn.write_buf.len() - conn.write_pos
+        let end = if std.os.target() is .Windows {
+            if rem_bytes > WIN_WRITE_CHUNK_BYTES {
+                conn.write_pos + WIN_WRITE_CHUNK_BYTES
+            } else {
+                conn.write_buf.len()
+            }
+        } else if rem_bytes > POSIX_PIPE_BUF_BYTES && conn.write_buf.len() >= 2 {
+            conn.write_buf.len() - 2
+        } else {
+            conn.write_buf.len()
+        }
+        let slice = conn.write_buf.view_range(conn.write_pos, end)
+        let wrote = if std.os.target() is .Windows {
+            let budget = if now >= deadline_ns {
+                WIN_POLL_WRITE_BUDGET_NS
+            } else if mode is .Poll && deadline_ns - now < WIN_POLL_WRITE_BUDGET_NS {
+                WIN_POLL_WRITE_BUDGET_NS
+            } else {
+                deadline_ns - now
+            }
+            write_some_bounded(mut conn.child, slice, budget, cancel)
+        } else {
+            try conn.child.write_some(slice)
+        }
+        match move wrote {
+            .Ok(n) => {
+                if n > 0 {
+                    conn.write_pos += n
+                    conn.write_partial = true
+                }
+                if conn.write_pos >= conn.write_buf.len() {
+                    conn.write_buf.clear()
+                    conn.write_pos = 0
+                    conn.write_partial = false
+                    conn.write_request_id = .None
+                }
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now2 = std.sys.Clock.now()
+                if now2 >= deadline_ns {
+                    if mode is .Poll {
+                        return
+                    }
+                    if conn.write_partial {
+                        retire_connection(mut conn)
+                    }
+                    fail Timeout { message: "ACP stdin write timed out" }
+                }
+                let rem = deadline_ns - now2
+                let slice_ns = if rem < POLL_SLICE_NS { rem } else { POLL_SLICE_NS }
+                drain_stdout_during_write(mut conn, slice_ns)
+            }
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
+                retire_connection(mut conn)
+                fail Timeout { message: "ACP stdin write timed out" }
+            }
+            .Err(std.sys.IoError { kind: .Other { code }, .. }) if code == std.os.EINTR => {
+                retire_connection(mut conn)
+                if is_token_cancelled(cancel) {
+                    fail Cancelled { message: "ACP write cancelled" }
+                }
+                fail Timeout { message: "ACP stdin write timed out" }
+            }
+            .Err(std.sys.IoError { kind: .BrokenPipe, .. }) => {
+                retire_connection(mut conn)
+                fail Closed { message: "ACP adapter closed stdin" }
+            }
+            .Err(std.sys.IoError { kind, path }) => {
+                if conn.write_partial {
+                    retire_connection(mut conn)
+                }
+                fail IoFailure { message: "${path}: ${kind.message()}" }
+            }
+        }
+    }
+}
+
+/// Flushes queued outbound frames within `timeout_ns` (default 5 seconds).
+pub fn Connection.flush(
+    mut conn: Connection,
+    timeout_ns: u64 = 5_000_000_000,
+) needs { std.sys.Clock, std.tasks.Tasks } fails { Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let deadline = saturating_add_u64(std.sys.Clock.now(), timeout_ns)
+    conn.flush_until(deadline, .None)?
+}
+
+/// Pumps outbound writes and waits up to `timeout_ns` (or until `cancel`) for the next `acp.Event`.
+///
+/// Delivers any previously deferred events first, then calls `step_transport`.
+pub fn Connection.step_with_cancel(
+    mut conn: Connection,
+    timeout_ns: u64,
+    cancel: Option<view CancelToken>,
+) -> StepResult needs { std.sys.Clock, std.tasks.Tasks } fails { Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    if conn.deferred_events.pop_front() is .Some(ev) {
+        return .Event { event: move ev }
+    }
+    step_transport(mut conn, timeout_ns, cancel)?
+}
+
+/// Waits up to `timeout_ns` for the next decoded `acp.Event`.
+pub fn Connection.step(
+    mut conn: Connection,
+    timeout_ns: u64,
+) -> StepResult needs { std.sys.Clock, std.tasks.Tasks } fails { Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    conn.step_with_cancel(timeout_ns, .None)?
+}
+
+/// Transport pump bypassing `deferred_events` so blocking waiters never spin on requeued events.
+priv fn step_transport(
+    mut conn: Connection,
+    timeout_ns: u64,
+    cancel: Option<view CancelToken>,
+) -> StepResult needs { std.sys.Clock, std.tasks.Tasks } fails { Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    if std.mem.replace<Option<PendingFlushFailure>>(mut conn.pending_error, .None) is .Some(pf) {
+        raise_pending_flush_failure(move pf)?
+    }
+    if conn.pending_eof {
+        conn.pending_eof = false
+        conn.closed = true
+        return .Eof
+    }
+    if conn.closed {
+        return .Closed
+    }
+    let deadline = saturating_add_u64(std.sys.Clock.now(), timeout_ns)
+    let polled_once = false
+    loop {
+        if is_token_cancelled(cancel) {
+            return .Cancelled
+        }
+        if conn.has_pending_writes() {
+            flush_with_mode(mut conn, deadline, cancel, .Poll)?
+        }
+        if conn.read_pos < conn.read_buf.len() {
+            let step = conn.framer.feed(
+                conn.read_buf.view_range(conn.read_pos, conn.read_buf.len()),
+                mut conn.line_buf,
+            )
+            match step {
+                .Line(consumed) => {
+                    advance_conn_buf(mut conn, consumed)
+                    if conn.client.feed(conn.line_buf.view_of()) is .Some(event) {
+                        if conn.has_pending_writes() {
+                            flush_poll_capture(mut conn, deadline, cancel)
+                        }
+                        return .Event { event: move event }
+                    }
+                    continue
+                }
+                .TooLong(consumed) => {
+                    advance_conn_buf(mut conn, consumed)
+                    return .Event { event: .ProtocolError { message: "inbound ACP line exceeded max_message_bytes" } }
+                }
+                .NeedMore => {
+                    conn.read_buf.clear()
+                    conn.read_pos = 0
+                }
+            }
+        }
+        let now = std.sys.Clock.now()
+        if polled_once && now >= deadline {
+            return .Timeout
+        }
+        let remaining = if now >= deadline { 0u64 } else { deadline - now }
+        let wait_ns = if remaining < POLL_SLICE_NS { remaining } else { POLL_SLICE_NS }
+        conn.read_buf.clear()
+        conn.read_pos = 0
+        polled_once = true
+        match read_child_stdout(mut conn, wait_ns)? {
+            .TimedOut => {
+                if std.sys.Clock.now() >= deadline {
+                    return .Timeout
+                }
+                continue
+            }
+            .Data => continue,
+            .Eof => {
+                match conn.framer.finish_into(mut conn.line_buf) {
+                    .Line => {
+                        conn.pending_eof = true
+                        if conn.client.feed(conn.line_buf.view_of()) is .Some(event) {
+                            if conn.has_pending_writes() {
+                                flush_poll_capture(mut conn, deadline, cancel)
+                            }
+                            return .Event { event: move event }
+                        }
+                        conn.pending_eof = false
+                        conn.closed = true
+                        return .Eof
+                    }
+                    .TooLong => {
+                        conn.pending_eof = true
+                        return .Event { event: .ProtocolError { message: "final unterminated ACP line exceeded max_message_bytes" } }
+                    }
+                    .Empty => {
+                        conn.closed = true
+                        return .Eof
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Request senders and inbound reply forwarders live in `connection_api.blood`.
+
+/// Closes a clean connection gracefully (flushing cancellation replies within `CLOSE_FLUSH_BUDGET_NS`,
+/// closing stdin, waiting up to 250 ms) and ALWAYS terminates the child process group via `IoChild.abort`.
+///
+/// If the connection was retired due to a timeout, cancel, or partial write, kills and reaps the
+/// adapter process BEFORE `child.abort()` closes stdin (on POSIX, Blood's `io_abort_posix` closes
+/// stdin before signaling the process group) so a buffered partial JSON frame can never be
+/// executed upon seeing EOF.
+pub fn Connection.close(move conn: Connection) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let c = conn
+    let was_retired = c.retired || c.closed
+    if !was_retired {
+        let _ = c.client.cancel_all_permissions()
+        let deadline = saturating_add_u64(std.sys.Clock.now(), CLOSE_FLUSH_BUDGET_NS)
+        let _flushed: Option<()> = try c.flush_until(deadline, .None)
+    }
+    let skip_eof = was_retired || c.retired || c.write_partial
+    retire_connection(mut c)
+    let Connection { child, .. } = move c
+    if skip_eof {
+        if !(std.os.target() is .Windows) {
+            if (try std.sys.Process.kill(child.pid().to_u64(), 9i32)) is .Err(_) {
+                ()
+            }
+            if (try child.wait_within(250_000_000)) is .Err(_) {
+                ()
+            }
+        }
+    } else {
+        child.close_stdin()
+        if (try child.wait_within(250_000_000)) is .Err(_) {
+            ()
+        }
+    }
+    // Always call abort() so Windows Job objects / POSIX process groups terminate all descendants.
+    child.abort()
+}
+
+@derive(Copy, Eq)
+priv enum ReadStep {
+    Data
+    TimedOut
+    Eof
+}
+
+/// Discards all unsent outbound frames and retires `conn` so abandoned requests can never be
+/// transmitted later and stale remote turns cannot pollute future turns.
+priv fn retire_connection(mut conn: Connection) {
+    conn.retired = true
+    conn.closed = true
+    conn.write_buf.clear()
+    conn.write_pos = 0
+    conn.write_partial = false
+    conn.write_request_id = .None
+    conn.pending_out = std.VecDeque.new<acp.Outbound>()
+    conn.client.close()
+    let _ = conn.client.take_outbound()
+}
+
+/// Removes any wholly unsent frame for `req_id` from `conn`'s transport buffers.
+/// Retires `conn` if `req_id` was partially written.
+/// Returns `true` if `req_id` was found and removed completely unsent (zero bytes transmitted).
+priv fn drop_pending_request_frame(mut conn: Connection, req_id: acp.RequestId) -> bool {
+    let dropped_unsent = false
+    if conn.write_request_id == .Some(req_id) {
+        if conn.write_partial {
+            retire_connection(mut conn)
+            return false
+        }
+        conn.write_buf.clear()
+        conn.write_pos = 0
+        conn.write_request_id = .None
+        dropped_unsent = true
+    }
+    let kept = std.VecDeque.new<acp.Outbound>()
+    while conn.pending_out.pop_front() is .Some(frame) {
+        if frame.request_id == .Some(req_id) {
+            dropped_unsent = true
+        } else {
+            kept.push_back(move frame)
+        }
+    }
+    conn.pending_out = move kept
+    dropped_unsent
+}
+
+priv fn flush_started_request_until(
+    mut conn: Connection,
+    req_id: acp.RequestId,
+    deadline: u64,
+) needs { std.sys.Clock, std.tasks.Tasks } fails { Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    let ok = false
+    defer if !ok {
+        conn.abort_request(req_id)
+    }
+    conn.flush_until(deadline, .None)?
+    ok = true
+}
+
+priv fn flush_poll_capture(
+    mut conn: Connection,
+    deadline: u64,
+    cancel: Option<view CancelToken>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    flush_with_mode(mut conn, deadline, cancel, .Poll) catch {
+        Closed { message } => { conn.pending_error = .Some(.Closed { err: Closed { message } }) },
+        Cancelled { message } => { conn.pending_error = .Some(.Cancelled { err: Cancelled { message } }) },
+        Timeout { message } => { conn.pending_error = .Some(.Timeout { err: Timeout { message } }) },
+        EmbeddedNewline { message } => { conn.pending_error = .Some(.EmbeddedNewline { err: EmbeddedNewline { message } }) },
+        IoFailure { message } => { conn.pending_error = .Some(.IoFailure { err: IoFailure { message } }) },
+    }
+}
+
+priv fn raise_pending_flush_failure(
+    move pf: PendingFlushFailure,
+) fails { Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    match move pf {
+        .Closed { err } => fail err,
+        .Cancelled { err } => fail err,
+        .Timeout { err } => fail err,
+        .EmbeddedNewline { err } => fail err,
+        .IoFailure { err } => fail err,
+    }
+}
+
+priv fn drain_client_outbound(mut conn: Connection) fails { EmbeddedNewline } {
+    if conn.client.has_outbound() {
+        for frame in move conn.client.take_outbound() {
+            if acp.has_embedded_newline(frame.bytes.view_of()) {
+                fail EmbeddedNewline { message: "outbound ACP frame contains embedded CR/LF" }
+            }
+            conn.pending_out.push_back(move frame)
+        }
+    }
+}
+
+priv fn drain_stdout_during_write(mut conn: Connection, slice_ns: u64) {
+    let max_buf = conn.client.max_message_bytes()
+    if conn.read_buf.len() >= max_buf {
+        return
+    }
+    if (try conn.child.read_stdout_within(mut conn.read_buf, slice_ns)) is .Err(_) {
+        ()
+    }
+}
+
+priv fn read_child_stdout(mut conn: Connection, wait_ns: u64) -> ReadStep fails { IoFailure } {
+    let res = try conn.child.read_stdout_within(mut conn.read_buf, wait_ns)
+    match move res {
+        .Ok(0u64) => .Eof,
+        .Ok(_) => .Data,
+        .Err(std.sys.IoError { kind: .TimedOut, .. }) => .TimedOut,
+        .Err(std.sys.IoError { kind: .BrokenPipe, .. }) => .Eof,
+        .Err(std.sys.IoError { kind, path }) => fail IoFailure {
+            message: "${path}: ${kind.message()}",
+        },
+    }
+}
+
+priv fn push_deferred_event(mut conn: Connection, move ev: acp.Event) fails { ProtocolError } {
+    if conn.deferred_events.len() >= MAX_DEFERRED_EVENTS {
+        fail ProtocolError {
+            message: "deferred event buffer exceeded ${MAX_DEFERRED_EVENTS} events; use a streaming callback",
+        }
+    }
+    conn.deferred_events.push_back(move ev)
+}
+
+priv fn advance_conn_buf(mut conn: Connection, consumed: u64) {
+    conn.read_pos += consumed
+    if conn.read_pos >= conn.read_buf.len() {
+        conn.read_buf.clear()
+        conn.read_pos = 0
+    }
+}
+
+priv fn is_token_cancelled(cancel: Option<view CancelToken>) -> bool {
+    if cancel is .Some(t) { t.is_cancelled() } else { false }
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}

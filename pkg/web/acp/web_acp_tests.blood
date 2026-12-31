@@ -1,0 +1,151 @@
+/// Unit tests for `pkg/web/acp`: `std.Storable`, `SessionView` bounds/transitions, `web.Wire`,
+/// `std.Json`, `acp.Event` session filtering, and Spinal Cut frontend JSON compatibility.
+namespace web.acp
+
+/// Compile-time assertion helper proving `T: std.Storable` (HMR-safe for `blood-web` islands).
+priv fn assert_storable<T: std.Storable>(_x: T) {}
+
+test "All web.acp state types satisfy std.Storable" {
+    assert_storable(ChatRole.Assistant)
+    assert_storable(PermissionChoice { option_id: "ok", name: "Allow", kind: "allow_once" })
+    assert_storable(PendingPermission { id: "1:1", generation: 1, seq: 1, tool_call_id: "t1", title: "Run" })
+    assert_storable(ChatEntry { role: .Assistant, text: "hi" })
+    assert_storable(ToolActivity { id: "t1", title: "state", kind: "read", status: "pending" })
+    assert_storable(DirectorStatus {})
+    assert_storable(UiEvent.Reset)
+    assert_storable(SessionView.new())
+}
+
+test "SessionView keeps trailing UTF-8 text, bounds tools and permissions, deduplicates, and resets on transitions" {
+    let view = SessionView.new()
+    view.max_entries = 6
+    view.max_entry_bytes = 8
+    view.max_tools = 2
+    view.max_permissions = 2
+
+    view.apply(.Connected { generation: 5, agent: "Fixture", session_id: "one", supports_images: true })
+    assert view.status.online && view.status.generation == 5 && view.status.supports_images
+
+    view.apply(.TurnStarted { user_text: "inspect" })
+    assert view.status.busy
+
+    // Coalescing retains trailing max_entry_bytes on valid UTF-8 boundaries (matching worker.mjs).
+    view.apply(.AssistantDelta { text: "12345" })
+    view.apply(.AssistantDelta { text: "67🚀9" })
+    let last = view.entries[view.entries.len() - 1].clone()
+    assert last.role is .Assistant
+    assert last.text == "567🚀9"
+
+    // Multi-byte boundary cut skips continuation bytes instead of emitting U+FFFD.
+    let v_cut = SessionView.new()
+    v_cut.max_entry_bytes = 4
+    v_cut.apply(.AssistantDelta { text: "ab🚀9" })
+    assert v_cut.entries[0].text == "9"
+
+    // Tools preserve initial status, deduplicate by id, and respect max_tools bound.
+    view.apply(.ToolStarted { id: "tc1", title: "one", kind: "read", status: "pending" })
+    assert view.tools.len() == 1 && view.tools[0].status == "pending"
+    view.apply(.ToolStarted { id: "tc1", title: "one-v2", kind: "read", status: "in_progress" })
+    assert view.tools.len() == 1 && view.tools[0].title == "one-v2"
+    view.apply(.ToolStarted { id: "tc2", title: "two", kind: "edit", status: "pending" })
+    view.apply(.ToolStarted { id: "tc3", title: "three", kind: "execute", status: "pending" })
+    assert view.tools.len() == 2 && view.tools[0].id == "tc2" && view.tools[1].id == "tc3"
+
+    // Duplicate permissions are ignored; non-terminal error leaves busy & permissions intact.
+    let perm = PendingPermission {
+        id: "5:1",
+        generation: 5,
+        seq: 1,
+        tool_call_id: "tc2",
+        title: "Stage",
+        options: [PermissionChoice { option_id: "ok", name: "Allow", kind: "allow_once" }],
+    }
+    view.apply(.PermissionRequested { permission: perm.clone() })
+    view.apply(.PermissionRequested { permission: perm })
+    assert view.permissions.len() == 1 && view.status.pending == ["5:1"]
+
+    view.apply(.Error { message: "transient diagnostic", terminal: false })
+    assert view.status.busy && view.permissions.len() == 1
+
+    // Terminal error clears both busy and pending permissions.
+    view.apply(.Error { message: "prompt failed", terminal: true })
+    assert !view.status.busy && view.permissions.is_empty() && view.status.pending.is_empty()
+
+    // Disconnected clears tools and connection state.
+    view.apply(.Disconnected { reason: .Some("closed") })
+    assert !view.status.online && view.tools.is_empty()
+
+    // Round-trip through web.Wire and std.Json.
+    let wout = web.WireOut.new()
+    web.Wire.put(view, mut wout)
+    let win = web.WireIn.from_vec(wout.into_vec())
+    assert web.Wire.take<SessionView>(mut win)? == view
+    assert std.json.decode<SessionView>(std.json.encode(view))? == view
+}
+
+test "ui_event_from_acp filters by session, gates thoughts, and Spinal Cut serializers match studio/app.js" {
+    let active_req = acp.RequestId.from_raw(7i64)
+    let opts = BridgeOptions {
+        expected_session_id: .Some("s1"),
+        active_prompt: .Some(active_req),
+        include_thoughts: false,
+    }
+
+    // Unrelated session update is dropped.
+    assert ui_event_from_acp(.SessionUpdate {
+        session_id: "other",
+        update: .AgentMessageChunk { content: acp.ContentBlock.text("leak") },
+    }, opts) is .None
+
+    // Thoughts are skipped unless opted in.
+    assert ui_event_from_acp(.SessionUpdate {
+        session_id: "s1",
+        update: .AgentThoughtChunk { content: acp.ContentBlock.text("thinking") },
+    }, opts) is .None
+
+    let opts_thoughts = BridgeOptions { expected_session_id: .Some("s1"), include_thoughts: true }
+    assert ui_event_from_acp(.SessionUpdate {
+        session_id: "s1",
+        update: .AgentThoughtChunk { content: acp.ContentBlock.text("thinking") },
+    }, opts_thoughts) == .Some(.ThoughtDelta { text: "thinking" })
+
+    // Unrelated RequestFailed is non-terminal; active prompt RequestFailed is terminal.
+    assert ui_event_from_acp(.RequestFailed {
+        request: acp.RequestId.from_raw(99i64),
+        error: jsonrpc.RpcError.internal_error("bg"),
+    }, opts) == .Some(.Error { message: "bg", terminal: false })
+
+    assert ui_event_from_acp(.RequestFailed {
+        request: active_req,
+        error: jsonrpc.RpcError.internal_error("turn"),
+    }, opts) == .Some(.Error { message: "turn", terminal: true })
+
+    // PermissionCancelled resolves permission in UI by generation-scoped token.
+    let pid = acp.PermissionId.new(3, 9)
+    assert ui_event_from_acp(.PermissionCancelled { id: pid, session_id: "s1" }, opts)
+        == .Some(.PermissionResolved { id: "3:9" })
+
+    // Spinal Cut frontend compatibility serializers match studio/app.js field names.
+    let st_json = encode_spinal_status_json(DirectorStatus {
+        online: true,
+        busy: true,
+        generation: 3,
+        agent: .Some("Fixture"),
+        session_id: .Some("s1"),
+        supports_images: true,
+        pending: ["3:9"],
+    })
+    assert st_json == "{\"online\":true,\"busy\":true,\"agent\":\"Fixture\",\"pending\":[\"3:9\"]}"
+
+    let assert .Some(perm_json) = encode_spinal_chat_payload_json(.PermissionRequested {
+        permission: PendingPermission {
+            id: "3:9",
+            generation: 3,
+            seq: 9,
+            tool_call_id: "tc1",
+            title: "Run tool",
+            options: [PermissionChoice { option_id: "ok", name: "Allow", kind: "allow_once" }],
+        },
+    })
+    assert perm_json == "{\"role\":\"permission\",\"text\":\"Run tool\",\"id\":\"3:9\",\"options\":[{\"optionId\":\"ok\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]}"
+}

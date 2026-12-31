@@ -1,0 +1,16 @@
+/// Thin `caps: []` adapter bridging `acp` to `blood-web` (`web.Wire`, `std.Json`,
+/// browser-safe `SessionView` state machine, and SSE/WS UI event envelopes).
+/// Adds zero bytes to apps that do not depend on `web.acp`.
+Package {
+    name: "web.acp"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "acp" }
+    ]
+    test_deps: [
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}

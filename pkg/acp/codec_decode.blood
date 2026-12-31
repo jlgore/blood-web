@@ -1,0 +1,744 @@
+/// ACP v1 JSON wire decoders using allocation-light `std.json.Cursor`.
+namespace acp
+
+priv fn decode_err(move message: str) -> DecodeError {
+    DecodeError { message }
+}
+
+priv fn cursor_err(bad: std.json.Bad) -> DecodeError {
+    DecodeError { message: bad.format() }
+}
+
+priv fn cursor_raw_str(c: std.json.Cursor) -> str fails { DecodeError } {
+    let raw = c.raw() catch { bad => fail cursor_err(bad) }
+    std.text.from_utf8_slice(raw) catch {
+        _ => fail decode_err("invalid UTF-8 in JSON payload"),
+    }
+}
+
+priv fn req_str(c: std.json.Cursor, key: str) -> str fails { DecodeError } {
+    let f = c.field(key) catch { bad => fail cursor_err(bad) }
+    f.as_str() catch { bad => fail cursor_err(bad) }
+}
+
+priv fn opt_str_null(c: std.json.Cursor, key: str) -> Option<str> fails { DecodeError } {
+    let .Some(f) = (c.opt_field(key) catch { bad => fail cursor_err(bad) }) else {
+        return .None
+    }
+    let kind = f.kind() catch { bad => fail cursor_err(bad) }
+    if kind is .Null {
+        return .None
+    }
+    .Some(f.as_str() catch { bad => fail cursor_err(bad) })
+}
+
+priv fn opt_bool_null(c: std.json.Cursor, key: str) -> bool fails { DecodeError } {
+    let .Some(f) = (c.opt_field(key) catch { bad => fail cursor_err(bad) }) else {
+        return false
+    }
+    let kind = f.kind() catch { bad => fail cursor_err(bad) }
+    if kind is .Null {
+        return false
+    }
+    f.as_bool() catch { bad => fail cursor_err(bad) }
+}
+
+priv fn opt_u64_null(c: std.json.Cursor, key: str) -> Option<u64> fails { DecodeError } {
+    let .Some(f) = (c.opt_field(key) catch { bad => fail cursor_err(bad) }) else {
+        return .None
+    }
+    let kind = f.kind() catch { bad => fail cursor_err(bad) }
+    if kind is .Null {
+        return .None
+    }
+    .Some(f.as_u64() catch { bad => fail cursor_err(bad) })
+}
+
+priv fn opt_obj_null(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> from { c } fails { DecodeError } {
+    let .Some(f) = (c.opt_field(key) catch { bad => fail cursor_err(bad) }) else {
+        return .None
+    }
+    let kind = f.kind() catch { bad => fail cursor_err(bad) }
+    if kind is .Null {
+        return .None
+    }
+    if !(kind is .Object) {
+        fail decode_err("expected JSON object for '${key}'")
+    }
+    .Some(f)
+}
+
+priv fn opt_array_null(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> from { c } fails { DecodeError } {
+    let .Some(f) = (c.opt_field(key) catch { bad => fail cursor_err(bad) }) else {
+        return .None
+    }
+    let kind = f.kind() catch { bad => fail cursor_err(bad) }
+    if kind is .Null {
+        return .None
+    }
+    if !(kind is .Array) {
+        fail decode_err("expected JSON array for '${key}'")
+    }
+    .Some(f)
+}
+
+priv fn req_array(c: std.json.Cursor, key: str) -> std.json.Cursor from { c } fails { DecodeError } {
+    let f = c.field(key) catch { bad => fail cursor_err(bad) }
+    let kind = f.kind() catch { bad => fail cursor_err(bad) }
+    if !(kind is .Array) {
+        fail decode_err("expected JSON array for '${key}'")
+    }
+    f
+}
+
+priv fn decode_impl(c: std.json.Cursor) -> Implementation fails { DecodeError } {
+    let name = req_str(c, "name")?
+    let version = req_str(c, "version")?
+    let title = opt_str_null(c, "title")?
+    Implementation { name, version, title }
+}
+
+priv fn decode_client_caps(c: std.json.Cursor) -> ClientCapabilities fails { DecodeError } {
+    let fs = if opt_obj_null(c, "fs")? is .Some(fsc) {
+        FileSystemCapabilities {
+            read_text_file: opt_bool_null(fsc, "readTextFile")?,
+            write_text_file: opt_bool_null(fsc, "writeTextFile")?,
+        }
+    } else {
+        FileSystemCapabilities {}
+    }
+    let terminal = opt_bool_null(c, "terminal")?
+    let config_options_boolean = if opt_obj_null(c, "session")? is .Some(sc) {
+        if opt_obj_null(sc, "configOptions")? is .Some(co) {
+            opt_bool_null(co, "boolean")?
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    ClientCapabilities { fs, terminal, config_options_boolean }
+}
+
+priv fn decode_agent_caps(c: std.json.Cursor) -> AgentCapabilities fails { DecodeError } {
+    let load_session = opt_bool_null(c, "loadSession")?
+    let prompt = if opt_obj_null(c, "promptCapabilities")? is .Some(pc) {
+        PromptCapabilities {
+            image: opt_bool_null(pc, "image")?,
+            audio: opt_bool_null(pc, "audio")?,
+            embedded_context: opt_bool_null(pc, "embeddedContext")?,
+        }
+    } else {
+        PromptCapabilities {}
+    }
+    let mcp = if opt_obj_null(c, "mcpCapabilities")? is .Some(mc) {
+        McpCapabilities {
+            http: opt_bool_null(mc, "http")?,
+            sse: opt_bool_null(mc, "sse")?,
+        }
+    } else {
+        McpCapabilities {}
+    }
+    let session = if opt_obj_null(c, "sessionCapabilities")? is .Some(sc) {
+        SessionCapabilities {
+            list: opt_obj_null(sc, "list")? is .Some(_),
+            resume: opt_obj_null(sc, "resume")? is .Some(_),
+            close: opt_obj_null(sc, "close")? is .Some(_),
+            delete: opt_obj_null(sc, "delete")? is .Some(_),
+        }
+    } else {
+        SessionCapabilities {}
+    }
+    AgentCapabilities { load_session, prompt, mcp, session }
+}
+
+priv fn parse_tool_kind(raw: str) -> ToolKind {
+    match raw {
+        "read" => .Read,
+        "edit" => .Edit,
+        "delete" => .Delete,
+        "move" => .Move,
+        "search" => .Search,
+        "execute" => .Execute,
+        "think" => .Think,
+        "fetch" => .Fetch,
+        "switch_mode" => .SwitchMode,
+        _ => .Other,
+    }
+}
+
+priv fn parse_tool_status(raw: str) -> Option<ToolCallStatus> {
+    match raw {
+        "pending" => .Some(.Pending),
+        "in_progress" => .Some(.InProgress),
+        "completed" => .Some(.Completed),
+        "failed" => .Some(.Failed),
+        _ => .None,
+    }
+}
+
+priv fn parse_permission_kind(raw: str) -> PermissionOptionKind fails { DecodeError } {
+    match raw {
+        "allow_once" => .AllowOnce,
+        "allow_always" => .AllowAlways,
+        "reject_once" => .RejectOnce,
+        "reject_always" => .RejectAlways,
+        _ => fail decode_err("unknown permission option kind '${raw}'"),
+    }
+}
+
+priv fn parse_stop_reason(raw: str) -> StopReason {
+    match raw {
+        "end_turn" => .EndTurn,
+        "max_tokens" => .MaxTokens,
+        "max_turn_requests" => .MaxTurnRequests,
+        "refusal" => .Refusal,
+        "cancelled" => .Cancelled,
+        _ => .Unknown { raw: raw.clone() },
+    }
+}
+
+priv fn decode_content_block(c: std.json.Cursor) -> ContentBlock fails { DecodeError } {
+    let kind = req_str(c, "type")?
+    match kind {
+        "text" => .Text { text: req_str(c, "text")? },
+        "image" => .Image {
+            data: req_str(c, "data")?,
+            mime_type: req_str(c, "mimeType")?,
+            uri: opt_str_null(c, "uri")?,
+        },
+        "audio" => .Audio {
+            data: req_str(c, "data")?,
+            mime_type: req_str(c, "mimeType")?,
+        },
+        "resource_link" => .ResourceLink {
+            uri: req_str(c, "uri")?,
+            name: req_str(c, "name")?,
+            title: opt_str_null(c, "title")?,
+            description: opt_str_null(c, "description")?,
+            mime_type: opt_str_null(c, "mimeType")?,
+            size: opt_u64_null(c, "size")?,
+        },
+        "resource" => {
+            let rc = c.field("resource") catch { bad => fail cursor_err(bad) }
+            let uri = req_str(rc, "uri")?
+            let mime_type = opt_str_null(rc, "mimeType")?
+            if opt_str_null(rc, "text")? is .Some(text) {
+                .Resource { resource: .Text { uri, text, mime_type } }
+            } else if opt_str_null(rc, "blob")? is .Some(blob) {
+                .Resource { resource: .Blob { uri, blob, mime_type } }
+            } else {
+                fail decode_err("embedded resource missing 'text' or 'blob'")
+            }
+        },
+        _ => fail decode_err("unsupported content block type '${kind}'"),
+    }
+}
+
+priv fn decode_tool_content_list(mut arr: std.json.Cursor) -> Vec<ToolCallContent> fails { DecodeError } {
+    let out: Vec<ToolCallContent> = []
+    while (arr.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(item) {
+        let t = req_str(item, "type")?
+        match t {
+            "content" => {
+                let inner = item.field("content") catch { bad => fail cursor_err(bad) }
+                out.push(.Content { content: decode_content_block(inner)? })
+            },
+            "diff" => out.push(.Diff {
+                path: req_str(item, "path")?,
+                old_text: opt_str_null(item, "oldText")?,
+                new_text: req_str(item, "newText")?,
+            }),
+            "terminal" => out.push(.Terminal { terminal_id: req_str(item, "terminalId")? }),
+            "session" => out.push(.Session { session_id: req_str(item, "sessionId")? }),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn decode_tool_locations(mut arr: std.json.Cursor) -> Vec<ToolCallLocation> fails { DecodeError } {
+    let out: Vec<ToolCallLocation> = []
+    while (arr.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(item) {
+        out.push(ToolCallLocation {
+            path: req_str(item, "path")?,
+            line: opt_u64_null(item, "line")?,
+        })
+    }
+    out
+}
+
+priv fn decode_tool_call_update(c: std.json.Cursor) -> ToolCallUpdate fails { DecodeError } {
+    let tool_call_id = req_str(c, "toolCallId")?
+    let title = opt_str_null(c, "title")?
+    let name = opt_str_null(c, "name")?
+    let kind: Option<ToolKind> = if opt_str_null(c, "kind")? is .Some(k) { .Some(parse_tool_kind(k)) } else { .None }
+    let status: Option<ToolCallStatus> = if opt_str_null(c, "status")? is .Some(st) { parse_tool_status(st) } else { .None }
+    let content: Option<Vec<ToolCallContent>> = if opt_array_null(c, "content")? is .Some(arr) {
+        let cur = arr
+        .Some(decode_tool_content_list(mut cur)?)
+    } else {
+        .None
+    }
+    let locations: Option<Vec<ToolCallLocation>> = if opt_array_null(c, "locations")? is .Some(arr) {
+        let cur = arr
+        .Some(decode_tool_locations(mut cur)?)
+    } else {
+        .None
+    }
+    let raw_input: Option<str> = if (c.opt_field("rawInput") catch { bad => fail cursor_err(bad) }) is .Some(f) {
+        .Some(cursor_raw_str(f)?)
+    } else {
+        .None
+    }
+    let raw_output: Option<str> = if (c.opt_field("rawOutput") catch { bad => fail cursor_err(bad) }) is .Some(f) {
+        .Some(cursor_raw_str(f)?)
+    } else {
+        .None
+    }
+    ToolCallUpdate { tool_call_id, title, name, kind, status, content, locations, raw_input, raw_output }
+}
+
+priv fn decode_modes(c: std.json.Cursor) -> SessionModeState fails { DecodeError } {
+    let current_mode_id = req_str(c, "currentModeId")?
+    let available_modes: Vec<SessionMode> = []
+    let cur = req_array(c, "availableModes")?
+    while (cur.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(item) {
+        available_modes.push(SessionMode {
+            id: req_str(item, "id")?,
+            name: req_str(item, "name")?,
+            description: opt_str_null(item, "description")?,
+        })
+    }
+    SessionModeState { current_mode_id, available_modes }
+}
+
+priv fn decode_mcp_servers(mut arr: std.json.Cursor) -> Vec<McpServer> fails { DecodeError } {
+    let servers: Vec<McpServer> = []
+    while (arr.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(item) {
+        let name = req_str(item, "name")?
+        match opt_str_null(item, "type")? {
+            .Some("http") => {
+                let url = req_str(item, "url")?
+                let headers: Vec<HttpHeader> = []
+                let hcur = req_array(item, "headers")?
+                while (hcur.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(h) {
+                    headers.push(HttpHeader {
+                        name: req_str(h, "name")?,
+                        value: req_str(h, "value")?,
+                    })
+                }
+                servers.push(.Http { name, url, headers })
+            },
+            .Some("sse") => {
+                let url = req_str(item, "url")?
+                let headers: Vec<HttpHeader> = []
+                let hcur = req_array(item, "headers")?
+                while (hcur.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(h) {
+                    headers.push(HttpHeader {
+                        name: req_str(h, "name")?,
+                        value: req_str(h, "value")?,
+                    })
+                }
+                servers.push(.Sse { name, url, headers })
+            },
+            .None | .Some("stdio") => {
+                let command = req_str(item, "command")?
+                let args: Vec<str> = []
+                let acur = req_array(item, "args")?
+                while (acur.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(a) {
+                    args.push(a.as_str() catch { bad => fail cursor_err(bad) })
+                }
+                let env: Vec<EnvVariable> = []
+                let ecur = req_array(item, "env")?
+                while (ecur.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(ev) {
+                    env.push(EnvVariable {
+                        name: req_str(ev, "name")?,
+                        value: req_str(ev, "value")?,
+                    })
+                }
+                servers.push(.Stdio { name, command, args, env })
+            },
+            .Some(other) => fail decode_err("unsupported MCP server type '${other}'"),
+        }
+    }
+    servers
+}
+
+/// Decodes `InitializeRequest` from JSON bytes.
+pub fn decode_initialize_request(bytes: [u8]) -> InitializeRequest fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    let pv_field = c.field("protocolVersion") catch { bad => fail cursor_err(bad) }
+    let pv = pv_field.as_u64() catch { bad => fail cursor_err(bad) }
+    if pv > std.u32.MAX.to_u64() {
+        fail decode_err("protocolVersion out of range")
+    }
+    let client_capabilities = if opt_obj_null(c, "clientCapabilities")? is .Some(cc) {
+        decode_client_caps(cc)?
+    } else {
+        ClientCapabilities {}
+    }
+    let client_info: Option<Implementation> = if opt_obj_null(c, "clientInfo")? is .Some(ci) {
+        .Some(decode_impl(ci)?)
+    } else {
+        .None
+    }
+    InitializeRequest {
+        protocol_version: pv.to_u32(),
+        client_capabilities,
+        client_info,
+    }
+}
+
+/// Decodes `InitializeResponse` from JSON bytes.
+pub fn decode_initialize_response(bytes: [u8]) -> InitializeResponse fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    let pv_field = c.field("protocolVersion") catch { bad => fail cursor_err(bad) }
+    let pv = pv_field.as_u64() catch { bad => fail cursor_err(bad) }
+    if pv > std.u32.MAX.to_u64() {
+        fail decode_err("protocolVersion out of range")
+    }
+    let agent_capabilities = if opt_obj_null(c, "agentCapabilities")? is .Some(ac) {
+        decode_agent_caps(ac)?
+    } else {
+        AgentCapabilities {}
+    }
+    let auth_methods: Vec<AuthMethod> = []
+    if opt_array_null(c, "authMethods")? is .Some(arr) {
+        let cur = arr
+        while (cur.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(item) {
+            auth_methods.push(AuthMethod {
+                id: req_str(item, "id")?,
+                name: req_str(item, "name")?,
+                description: opt_str_null(item, "description")?,
+            })
+        }
+    }
+    let agent_info: Option<Implementation> = if opt_obj_null(c, "agentInfo")? is .Some(ai) {
+        .Some(decode_impl(ai)?)
+    } else {
+        .None
+    }
+    InitializeResponse {
+        protocol_version: pv.to_u32(),
+        agent_capabilities,
+        auth_methods,
+        agent_info,
+    }
+}
+
+/// Decodes `NewSessionRequest` from JSON bytes (`cwd` and `mcpServers` required per ACP v1).
+pub fn decode_new_session_request(bytes: [u8]) -> NewSessionRequest fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    let cwd = req_str(c, "cwd")?
+    let cur = req_array(c, "mcpServers")?
+    let mcp_servers = decode_mcp_servers(mut cur)?
+    let additional_directories: Vec<str> = []
+    if opt_array_null(c, "additionalDirectories")? is .Some(arr) {
+        let dcur = arr
+        while (dcur.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(item) {
+            additional_directories.push(item.as_str() catch { bad => fail cursor_err(bad) })
+        }
+    }
+    NewSessionRequest { cwd, mcp_servers, additional_directories }
+}
+
+/// Decodes `NewSessionResponse` from JSON bytes.
+pub fn decode_new_session_response(bytes: [u8]) -> NewSessionResponse fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    let session_id = req_str(c, "sessionId")?
+    let modes: Option<SessionModeState> = if opt_obj_null(c, "modes")? is .Some(mc) {
+        .Some(decode_modes(mc)?)
+    } else {
+        .None
+    }
+    let config_options_raw: Option<str> = if (c.opt_field("configOptions") catch { bad => fail cursor_err(bad) }) is .Some(f) {
+        let kind = f.kind() catch { bad => fail cursor_err(bad) }
+        if kind is .Null { .None } else { .Some(cursor_raw_str(f)?) }
+    } else {
+        .None
+    }
+    NewSessionResponse { session_id, modes, config_options_raw }
+}
+
+/// Decodes `LoadSessionRequest` from JSON bytes (`sessionId`, `cwd`, and `mcpServers` required).
+pub fn decode_load_session_request(bytes: [u8]) -> LoadSessionRequest fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    let session_id = req_str(c, "sessionId")?
+    let cwd = req_str(c, "cwd")?
+    let cur = req_array(c, "mcpServers")?
+    let mcp_servers = decode_mcp_servers(mut cur)?
+    let additional_directories: Vec<str> = []
+    if opt_array_null(c, "additionalDirectories")? is .Some(arr) {
+        let dcur = arr
+        while (dcur.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(item) {
+            additional_directories.push(item.as_str() catch { bad => fail cursor_err(bad) })
+        }
+    }
+    LoadSessionRequest { session_id, cwd, mcp_servers, additional_directories }
+}
+
+/// Decodes `LoadSessionResponse` from JSON bytes.
+pub fn decode_load_session_response(bytes: [u8]) -> LoadSessionResponse fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    let modes: Option<SessionModeState> = if opt_obj_null(c, "modes")? is .Some(mc) {
+        .Some(decode_modes(mc)?)
+    } else {
+        .None
+    }
+    let config_options_raw: Option<str> = if (c.opt_field("configOptions") catch { bad => fail cursor_err(bad) }) is .Some(f) {
+        let kind = f.kind() catch { bad => fail cursor_err(bad) }
+        if kind is .Null { .None } else { .Some(cursor_raw_str(f)?) }
+    } else {
+        .None
+    }
+    LoadSessionResponse { modes, config_options_raw }
+}
+
+/// Decodes `PromptRequest` from JSON bytes.
+pub fn decode_prompt_request(bytes: [u8]) -> PromptRequest fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    let session_id = req_str(c, "sessionId")?
+    let prompt_arr = c.field("prompt") catch { bad => fail cursor_err(bad) }
+    let prompt: Vec<ContentBlock> = []
+    while (prompt_arr.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(item) {
+        prompt.push(decode_content_block(item)?)
+    }
+    PromptRequest { session_id, prompt }
+}
+
+/// Decodes `PromptResponse` from JSON bytes.
+pub fn decode_prompt_response(bytes: [u8]) -> PromptResponse fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    let stop_reason = parse_stop_reason(req_str(c, "stopReason")?)
+    PromptResponse { stop_reason }
+}
+
+/// Decodes a `session/update` notification parameter object into `(session_id, SessionUpdate)`.
+pub fn decode_session_notification(bytes: [u8]) -> (str, SessionUpdate) fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    let session_id = req_str(c, "sessionId")?
+    let u = c.field("update") catch { bad => fail cursor_err(bad) }
+    let kind = req_str(u, "sessionUpdate")?
+    let update: SessionUpdate = match kind {
+        "user_message_chunk" => {
+            let content = decode_content_block(u.field("content") catch { bad => fail cursor_err(bad) })?
+            .UserMessageChunk { content, message_id: opt_str_null(u, "messageId")? }
+        },
+        "agent_message_chunk" => {
+            let content = decode_content_block(u.field("content") catch { bad => fail cursor_err(bad) })?
+            .AgentMessageChunk { content, message_id: opt_str_null(u, "messageId")? }
+        },
+        "agent_thought_chunk" => {
+            let content = decode_content_block(u.field("content") catch { bad => fail cursor_err(bad) })?
+            .AgentThoughtChunk { content, message_id: opt_str_null(u, "messageId")? }
+        },
+        "tool_call" => {
+            let tool_call_id = req_str(u, "toolCallId")?
+            let title = req_str(u, "title")?
+            let name = opt_str_null(u, "name")?
+            let tk: Option<ToolKind> = if opt_str_null(u, "kind")? is .Some(k) { .Some(parse_tool_kind(k)) } else { .None }
+            let st: Option<ToolCallStatus> = if opt_str_null(u, "status")? is .Some(s) { parse_tool_status(s) } else { .None }
+            let content = if opt_array_null(u, "content")? is .Some(arr) {
+                let cur = arr
+                decode_tool_content_list(mut cur)?
+            } else {
+                []
+            }
+            let locations = if opt_array_null(u, "locations")? is .Some(arr) {
+                let cur = arr
+                decode_tool_locations(mut cur)?
+            } else {
+                []
+            }
+            let raw_input: Option<str> = if (u.opt_field("rawInput") catch { bad => fail cursor_err(bad) }) is .Some(f) {
+                .Some(cursor_raw_str(f)?)
+            } else {
+                .None
+            }
+            let raw_output: Option<str> = if (u.opt_field("rawOutput") catch { bad => fail cursor_err(bad) }) is .Some(f) {
+                .Some(cursor_raw_str(f)?)
+            } else {
+                .None
+            }
+            .ToolCall {
+                call: ToolCall {
+                    tool_call_id, title, name, kind: tk, status: st,
+                    content, locations, raw_input, raw_output,
+                },
+            }
+        },
+        "tool_call_update" => .ToolCallUpdate { update: decode_tool_call_update(u)? },
+        "plan" => {
+            let entries: Vec<PlanEntry> = []
+            let cur = req_array(u, "entries")?
+            while (cur.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(item) {
+                let priority: PlanEntryPriority = match req_str(item, "priority")? {
+                    "high" => .High,
+                    "low" => .Low,
+                    _ => .Medium,
+                }
+                let status: PlanEntryStatus = match req_str(item, "status")? {
+                    "in_progress" => .InProgress,
+                    "completed" => .Completed,
+                    _ => .Pending,
+                }
+                entries.push(PlanEntry {
+                    content: req_str(item, "content")?,
+                    priority,
+                    status,
+                })
+            }
+            .Plan { entries }
+        },
+        "current_mode_update" => .CurrentModeUpdate { current_mode_id: req_str(u, "currentModeId")? },
+        "session_info_update" => .SessionInfoUpdate {
+            title: opt_str_null(u, "title")?,
+            raw: cursor_raw_str(u)?,
+        },
+        "config_option_update" => .ConfigOptionUpdate { raw: cursor_raw_str(u)? },
+        "available_commands_update" => .AvailableCommandsUpdate { raw: cursor_raw_str(u)? },
+        "usage_update" => .UsageUpdate { raw: cursor_raw_str(u)? },
+        _ => .Unknown { kind, raw: cursor_raw_str(u)? },
+    }
+    (session_id, update)
+}
+
+/// Decodes `RequestPermissionRequest` from JSON bytes.
+pub fn decode_request_permission_request(bytes: [u8]) -> RequestPermissionRequest fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    let session_id = req_str(c, "sessionId")?
+    let tc = c.field("toolCall") catch { bad => fail cursor_err(bad) }
+    let tool_call = decode_tool_call_update(tc)?
+    let opt_arr = c.field("options") catch { bad => fail cursor_err(bad) }
+    let options: Vec<PermissionOption> = []
+    while (opt_arr.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(item) {
+        options.push(PermissionOption {
+            option_id: req_str(item, "optionId")?,
+            name: req_str(item, "name")?,
+            kind: parse_permission_kind(req_str(item, "kind")?)?,
+        })
+    }
+    RequestPermissionRequest { session_id, tool_call, options }
+}
+
+/// Decodes `RequestPermissionResponse` from JSON bytes.
+pub fn decode_request_permission_response(bytes: [u8]) -> RequestPermissionResponse fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    let oc = c.field("outcome") catch { bad => fail cursor_err(bad) }
+    let kind = req_str(oc, "outcome")?
+    let outcome: PermissionOutcome = match kind {
+        "cancelled" => .Cancelled,
+        "selected" => .Selected { option_id: req_str(oc, "optionId")? },
+        _ => fail decode_err("unknown permission outcome '${kind}'"),
+    }
+    RequestPermissionResponse { outcome }
+}
+
+/// Decodes `ReadTextFileRequest` from JSON bytes.
+pub fn decode_read_text_file_request(bytes: [u8]) -> ReadTextFileRequest fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    ReadTextFileRequest {
+        session_id: req_str(c, "sessionId")?,
+        path: req_str(c, "path")?,
+        line: opt_u64_null(c, "line")?,
+        limit: opt_u64_null(c, "limit")?,
+    }
+}
+
+/// Decodes `WriteTextFileRequest` from JSON bytes.
+pub fn decode_write_text_file_request(bytes: [u8]) -> WriteTextFileRequest fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    WriteTextFileRequest {
+        session_id: req_str(c, "sessionId")?,
+        path: req_str(c, "path")?,
+        content: req_str(c, "content")?,
+    }
+}
+
+/// Decodes `CreateTerminalRequest` from JSON bytes.
+pub fn decode_create_terminal_request(bytes: [u8]) -> CreateTerminalRequest fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    let args: Vec<str> = []
+    if opt_array_null(c, "args")? is .Some(arr) {
+        let cur = arr
+        while (cur.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(a) {
+            args.push(a.as_str() catch { bad => fail cursor_err(bad) })
+        }
+    }
+    let env: Vec<EnvVariable> = []
+    if opt_array_null(c, "env")? is .Some(arr) {
+        let cur = arr
+        while (cur.next_elem() catch { bad => fail cursor_err(bad) }) is .Some(ev) {
+            env.push(EnvVariable {
+                name: req_str(ev, "name")?,
+                value: req_str(ev, "value")?,
+            })
+        }
+    }
+    CreateTerminalRequest {
+        session_id: req_str(c, "sessionId")?,
+        command: req_str(c, "command")?,
+        args,
+        env,
+        cwd: opt_str_null(c, "cwd")?,
+        output_byte_limit: opt_u64_null(c, "outputByteLimit")?,
+    }
+}
+
+/// Decodes `TerminalRefRequest` (shared by `terminal/output`, `wait_for_exit`, `kill`, `release`).
+pub fn decode_terminal_ref_request(bytes: [u8]) -> TerminalRefRequest fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    TerminalRefRequest {
+        session_id: req_str(c, "sessionId")?,
+        terminal_id: req_str(c, "terminalId")?,
+    }
+}
+
+/// Decodes `SetSessionModeRequest` from JSON bytes.
+pub fn decode_set_session_mode_request(bytes: [u8]) -> SetSessionModeRequest fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    SetSessionModeRequest {
+        session_id: req_str(c, "sessionId")?,
+        mode_id: req_str(c, "modeId")?,
+    }
+}
+
+/// Decodes `SetSessionConfigOptionRequest` (both string select and `{type:"boolean",value:bool}`).
+pub fn decode_set_session_config_option_request(bytes: [u8]) -> SetSessionConfigOptionRequest fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    let session_id = req_str(c, "sessionId")?
+    let config_id = req_str(c, "configId")?
+    let value: ConfigOptionValue = match opt_str_null(c, "type")? {
+        .Some("boolean") => {
+            let vf = c.field("value") catch { bad => fail cursor_err(bad) }
+            .Bool { value: vf.as_bool() catch { bad => fail cursor_err(bad) } }
+        }
+        .None => .Select { value: req_str(c, "value")? },
+        .Some(other) => fail decode_err("unsupported config option value type '${other}'"),
+    }
+    SetSessionConfigOptionRequest { session_id, config_id, value }
+}
+
+/// Decodes `SetSessionConfigOptionResponse` (`configOptions` array required per ACP v1).
+pub fn decode_set_session_config_option_response(bytes: [u8]) -> SetSessionConfigOptionResponse fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    let arr = req_array(c, "configOptions")?
+    SetSessionConfigOptionResponse { config_options_raw: cursor_raw_str(arr)? }
+}
+
+/// Decodes a `session/cancel` notification parameter object into its `sessionId`.
+pub fn decode_cancel_notification(bytes: [u8]) -> str fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    req_str(c, "sessionId")?
+}
+
+/// Decodes a `$/cancel_request` notification parameter object into its `jsonrpc.Id`.
+pub fn decode_cancel_request_notification(bytes: [u8]) -> jsonrpc.Id fails { DecodeError } {
+    let c = std.json.Cursor.new(bytes)
+    let rf = c.field("requestId") catch { bad => fail cursor_err(bad) }
+    let raw = rf.raw() catch { bad => fail cursor_err(bad) }
+    jsonrpc.parse_id_bytes(raw) catch {
+        err => fail decode_err("invalid requestId: ${err.message}"),
+    }
+}

@@ -1,0 +1,695 @@
+/// Shared Agent Client Protocol (ACP v1) wire types, constants, and adapter presets.
+namespace acp
+
+/// ACP v1 protocol version integer negotiated by `initialize`.
+pub const PROTOCOL_VERSION: u32 = 1
+
+/// Default maximum inbound/outbound message length in bytes (16 MiB).
+/// Sized to accommodate multimodal prompts (e.g. up to 8 base64 PNG frames plus schema).
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 16_777_216
+
+/// Default maximum simultaneous in-flight outbound requests.
+pub const DEFAULT_MAX_PENDING_REQUESTS: u64 = 64
+
+/// Default maximum simultaneous pending permission requests.
+pub const DEFAULT_MAX_PENDING_PERMISSIONS: u64 = 64
+
+/// Default maximum simultaneous pending inbound agent -> client requests.
+pub const DEFAULT_MAX_PENDING_INBOUND: u64 = 64
+
+/// Maximum number of permission options accepted in a single `session/request_permission`.
+pub const MAX_PERMISSION_OPTIONS: u64 = 64
+
+// Agent-handled methods (Client -> Agent).
+pub const METHOD_INITIALIZE: str = "initialize"
+pub const METHOD_AUTHENTICATE: str = "authenticate"
+pub const METHOD_SESSION_NEW: str = "session/new"
+pub const METHOD_SESSION_LOAD: str = "session/load"
+pub const METHOD_SESSION_LIST: str = "session/list"
+pub const METHOD_SESSION_RESUME: str = "session/resume"
+pub const METHOD_SESSION_CLOSE: str = "session/close"
+pub const METHOD_SESSION_DELETE: str = "session/delete"
+pub const METHOD_SESSION_SET_MODE: str = "session/set_mode"
+pub const METHOD_SESSION_SET_CONFIG_OPTION: str = "session/set_config_option"
+pub const METHOD_SESSION_PROMPT: str = "session/prompt"
+pub const METHOD_SESSION_CANCEL: str = "session/cancel"
+
+// Client-handled methods (Agent -> Client).
+pub const METHOD_SESSION_UPDATE: str = "session/update"
+pub const METHOD_SESSION_REQUEST_PERMISSION: str = "session/request_permission"
+pub const METHOD_FS_READ_TEXT_FILE: str = "fs/read_text_file"
+pub const METHOD_FS_WRITE_TEXT_FILE: str = "fs/write_text_file"
+pub const METHOD_TERMINAL_CREATE: str = "terminal/create"
+pub const METHOD_TERMINAL_OUTPUT: str = "terminal/output"
+pub const METHOD_TERMINAL_WAIT_FOR_EXIT: str = "terminal/wait_for_exit"
+pub const METHOD_TERMINAL_KILL: str = "terminal/kill"
+pub const METHOD_TERMINAL_RELEASE: str = "terminal/release"
+
+// Protocol-level notifications.
+pub const METHOD_CANCEL_REQUEST: str = "$/cancel_request"
+
+// ACP-specific JSON-RPC error codes.
+pub const ERR_AUTH_REQUIRED: i32 = -32000i32
+pub const ERR_RESOURCE_NOT_FOUND: i32 = -32002i32
+pub const ERR_REQUEST_CANCELLED: i32 = -32800i32
+
+/// Invalid configuration or input argument rejected by `acp`.
+@derive(Eq, Show)
+pub struct InvalidConfig {
+    pub message: str
+}
+
+/// Operation called in an invalid client or agent lifecycle phase (e.g. before `initialize` or while busy).
+@derive(Eq, Show)
+pub struct InvalidState {
+    pub message: str
+}
+
+/// Requested operation requires a capability not advertised by the remote ACP peer.
+@derive(Eq, Show)
+pub struct UnsupportedCapability {
+    pub message: str
+}
+
+/// Configured in-flight request or pending permission table limit was reached.
+@derive(Eq, Show)
+pub struct TooManyPending {
+    pub message: str
+}
+
+/// Outbound JSON-RPC encoding or `max_message_bytes` framing failure.
+@derive(Eq, Show)
+pub struct EncodeError {
+    pub message: str
+}
+
+/// Inbound ACP JSON payload decoding or schema validation failure.
+@derive(Eq, Show)
+pub struct DecodeError {
+    pub message: str
+}
+
+/// Identifies a client or agent implementation.
+@derive(Eq, Show)
+pub struct Implementation {
+    pub name: str
+    pub version: str
+    pub title: Option<str> = .None
+}
+
+/// Returns `title` when present and non-empty, otherwise `name`.
+pub fn Implementation.display_name(info: Implementation) -> str {
+    if info.title is .Some(t) && !t.is_empty() {
+        return t.clone()
+    }
+    info.name.clone()
+}
+
+/// File system capabilities advertised by the client during `initialize`.
+@derive(Copy, Eq, Show)
+pub struct FileSystemCapabilities {
+    pub read_text_file: bool = false
+    pub write_text_file: bool = false
+}
+
+/// Capabilities advertised by the client during `initialize`.
+@derive(Copy, Eq, Show)
+pub struct ClientCapabilities {
+    pub fs: FileSystemCapabilities = FileSystemCapabilities {}
+    pub terminal: bool = false
+    /// Whether the client advertises `session.configOptions.boolean` for boolean config values.
+    pub config_options_boolean: bool = false
+}
+
+/// Prompt content capabilities advertised by the agent during `initialize`.
+@derive(Copy, Eq, Show)
+pub struct PromptCapabilities {
+    pub image: bool = false
+    pub audio: bool = false
+    pub embedded_context: bool = false
+}
+
+/// MCP transport capabilities advertised by the agent during `initialize`.
+@derive(Copy, Eq, Show)
+pub struct McpCapabilities {
+    pub http: bool = false
+    pub sse: bool = false
+}
+
+/// Session lifecycle capabilities advertised by the agent during `initialize`.
+@derive(Copy, Eq, Show)
+pub struct SessionCapabilities {
+    pub list: bool = false
+    pub resume: bool = false
+    pub close: bool = false
+    pub delete: bool = false
+}
+
+/// Capabilities advertised by the agent during `initialize`.
+@derive(Copy, Eq, Show)
+pub struct AgentCapabilities {
+    pub load_session: bool = false
+    pub prompt: PromptCapabilities = PromptCapabilities {}
+    pub mcp: McpCapabilities = McpCapabilities {}
+    pub session: SessionCapabilities = SessionCapabilities {}
+}
+
+/// Authentication method advertised by the agent in `InitializeResponse`.
+@derive(Eq, Show)
+pub struct AuthMethod {
+    pub id: str
+    pub name: str
+    pub description: Option<str> = .None
+}
+
+/// Environment variable passed to a stdio MCP server or terminal.
+@derive(Eq, Show)
+pub struct EnvVariable {
+    pub name: str
+    pub value: str
+}
+
+/// HTTP header passed to an HTTP or SSE MCP server.
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+/// MCP server descriptor passed in `session/new` or `session/load`.
+@derive(Eq, Show)
+pub enum McpServer {
+    /// Local stdio MCP server (no `type` discriminator on the wire per ACP v1).
+    Stdio {
+        name: str
+        command: str
+        args: Vec<str> = []
+        env: Vec<EnvVariable> = []
+    }
+    /// Streamable HTTP MCP server (`"type": "http"`).
+    Http {
+        name: str
+        url: str
+        headers: Vec<HttpHeader> = []
+    }
+    /// Legacy SSE MCP server (`"type": "sse"`).
+    Sse {
+        name: str
+        url: str
+        headers: Vec<HttpHeader> = []
+    }
+}
+
+/// Creates a stdio `McpServer` descriptor.
+pub fn McpServer.stdio(
+    move name: str,
+    move command: str,
+    move args: Vec<str> = [],
+    move env: Vec<EnvVariable> = [],
+) -> McpServer {
+    .Stdio { name, command, args, env }
+}
+
+/// Creates an HTTP `McpServer` descriptor.
+pub fn McpServer.http(
+    move name: str,
+    move url: str,
+    move headers: Vec<HttpHeader> = [],
+) -> McpServer {
+    .Http { name, url, headers }
+}
+
+/// Creates an SSE `McpServer` descriptor.
+pub fn McpServer.sse(
+    move name: str,
+    move url: str,
+    move headers: Vec<HttpHeader> = [],
+) -> McpServer {
+    .Sse { name, url, headers }
+}
+
+/// Embedded resource content carried inside `ContentBlock.Resource`.
+@derive(Eq, Show)
+pub enum EmbeddedResource {
+    Text { uri: str, text: str, mime_type: Option<str> = .None }
+    Blob { uri: str, blob: str, mime_type: Option<str> = .None }
+}
+
+/// One content block in `session/prompt`, `session/update`, or tool call output.
+@derive(Eq, Show)
+pub enum ContentBlock {
+    Text { text: str }
+    Image { data: str, mime_type: str, uri: Option<str> = .None }
+    Audio { data: str, mime_type: str }
+    ResourceLink {
+        uri: str
+        name: str
+        title: Option<str> = .None
+        description: Option<str> = .None
+        mime_type: Option<str> = .None
+        size: Option<u64> = .None
+    }
+    Resource { resource: EmbeddedResource }
+}
+
+/// Builds a text `ContentBlock`.
+pub fn ContentBlock.text(move text: str) -> ContentBlock {
+    .Text { text }
+}
+
+/// Builds an image `ContentBlock` from base64 data and a MIME type.
+pub fn ContentBlock.image(move data: str, move mime_type: str) -> ContentBlock {
+    .Image { data, mime_type }
+}
+
+/// Builds an audio `ContentBlock` from base64 data and a MIME type.
+pub fn ContentBlock.audio(move data: str, move mime_type: str) -> ContentBlock {
+    .Audio { data, mime_type }
+}
+
+/// Returns the text payload if `b` is `ContentBlock.Text`.
+pub fn ContentBlock.as_text(b: ContentBlock) -> Option<view str> from { b } {
+    match b {
+        .Text { text } => .Some(text),
+        _ => .None,
+    }
+}
+
+/// Reports whether any block in `prompt` is an image block.
+pub fn prompt_has_images(prompt: [ContentBlock]) -> bool {
+    for part in prompt {
+        if part is .Image { .. } {
+            return true
+        }
+    }
+    false
+}
+
+/// Reports whether any block in `prompt` is an audio block.
+pub fn prompt_has_audio(prompt: [ContentBlock]) -> bool {
+    for part in prompt {
+        if part is .Audio { .. } {
+            return true
+        }
+    }
+    false
+}
+
+/// Reports whether any block in `prompt` is an embedded resource block.
+pub fn prompt_has_embedded_resources(prompt: [ContentBlock]) -> bool {
+    for part in prompt {
+        if part is .Resource { .. } {
+            return true
+        }
+    }
+    false
+}
+
+/// Category of a tool call.
+@derive(Copy, Eq, Show)
+pub enum ToolKind {
+    Read
+    Edit
+    Delete
+    Move
+    Search
+    Execute
+    Think
+    Fetch
+    SwitchMode
+    Other
+}
+
+/// Wire string for `ToolKind`.
+pub fn ToolKind.as_str(k: ToolKind) -> str {
+    match k {
+        .Read => "read",
+        .Edit => "edit",
+        .Delete => "delete",
+        .Move => "move",
+        .Search => "search",
+        .Execute => "execute",
+        .Think => "think",
+        .Fetch => "fetch",
+        .SwitchMode => "switch_mode",
+        .Other => "other",
+    }
+}
+
+/// Execution status of a tool call.
+@derive(Copy, Eq, Show)
+pub enum ToolCallStatus {
+    Pending
+    InProgress
+    Completed
+    Failed
+}
+
+/// Wire string for `ToolCallStatus`.
+pub fn ToolCallStatus.as_str(s: ToolCallStatus) -> str {
+    match s {
+        .Pending => "pending",
+        .InProgress => "in_progress",
+        .Completed => "completed",
+        .Failed => "failed",
+    }
+}
+
+/// File location affected by a tool call.
+@derive(Eq, Show)
+pub struct ToolCallLocation {
+    pub path: str
+    pub line: Option<u64> = .None
+}
+
+/// Content item produced by a tool call.
+@derive(Eq, Show)
+pub enum ToolCallContent {
+    Content { content: ContentBlock }
+    Diff { path: str, old_text: Option<str> = .None, new_text: str }
+    Terminal { terminal_id: str }
+    Session { session_id: str }
+}
+
+/// Initial tool call announcement in `session/update`.
+@derive(Eq, Show)
+pub struct ToolCall {
+    pub tool_call_id: str
+    pub title: str
+    pub name: Option<str> = .None
+    pub kind: Option<ToolKind> = .None
+    pub status: Option<ToolCallStatus> = .None
+    pub content: Vec<ToolCallContent> = []
+    pub locations: Vec<ToolCallLocation> = []
+    pub raw_input: Option<str> = .None
+    pub raw_output: Option<str> = .None
+}
+
+/// Incremental tool call update in `session/update` or `session/request_permission`.
+@derive(Eq, Show)
+pub struct ToolCallUpdate {
+    pub tool_call_id: str
+    pub title: Option<str> = .None
+    pub name: Option<str> = .None
+    pub kind: Option<ToolKind> = .None
+    pub status: Option<ToolCallStatus> = .None
+    pub content: Option<Vec<ToolCallContent>> = .None
+    pub locations: Option<Vec<ToolCallLocation>> = .None
+    pub raw_input: Option<str> = .None
+    pub raw_output: Option<str> = .None
+}
+
+/// Permission option kind.
+@derive(Copy, Eq, Show)
+pub enum PermissionOptionKind {
+    AllowOnce
+    AllowAlways
+    RejectOnce
+    RejectAlways
+}
+
+/// Wire string for `PermissionOptionKind`.
+pub fn PermissionOptionKind.as_str(k: PermissionOptionKind) -> str {
+    match k {
+        .AllowOnce => "allow_once",
+        .AllowAlways => "allow_always",
+        .RejectOnce => "reject_once",
+        .RejectAlways => "reject_always",
+    }
+}
+
+/// Reports whether `k` is a one-shot (`allow_once` or `reject_once`) permission option.
+pub fn PermissionOptionKind.is_once(k: PermissionOptionKind) -> bool {
+    k is .AllowOnce | .RejectOnce
+}
+
+/// One selectable option in `session/request_permission`.
+@derive(Eq, Show)
+pub struct PermissionOption {
+    pub option_id: str
+    pub name: str
+    pub kind: PermissionOptionKind
+}
+
+/// Client decision returned for `session/request_permission`.
+@derive(Eq, Show)
+pub enum PermissionOutcome {
+    Selected { option_id: str }
+    Cancelled
+}
+
+/// Priority of a plan entry.
+@derive(Copy, Eq, Show)
+pub enum PlanEntryPriority {
+    High
+    Medium
+    Low
+}
+
+/// Wire string for `PlanEntryPriority`.
+pub fn PlanEntryPriority.as_str(p: PlanEntryPriority) -> str {
+    match p {
+        .High => "high",
+        .Medium => "medium",
+        .Low => "low",
+    }
+}
+
+/// Status of a plan entry.
+@derive(Copy, Eq, Show)
+pub enum PlanEntryStatus {
+    Pending
+    InProgress
+    Completed
+}
+
+/// Wire string for `PlanEntryStatus`.
+pub fn PlanEntryStatus.as_str(s: PlanEntryStatus) -> str {
+    match s {
+        .Pending => "pending",
+        .InProgress => "in_progress",
+        .Completed => "completed",
+    }
+}
+
+/// One item in a `plan` session update.
+@derive(Eq, Show)
+pub struct PlanEntry {
+    pub content: str
+    pub priority: PlanEntryPriority
+    pub status: PlanEntryStatus
+}
+
+/// One available session mode.
+@derive(Eq, Show)
+pub struct SessionMode {
+    pub id: str
+    pub name: str
+    pub description: Option<str> = .None
+}
+
+/// Current and available modes returned by `session/new` or `session/load`.
+@derive(Eq, Show)
+pub struct SessionModeState {
+    pub current_mode_id: str
+    pub available_modes: Vec<SessionMode> = []
+}
+
+/// Reason an agent stopped processing a `session/prompt` turn.
+@derive(Eq, Show)
+pub enum StopReason {
+    EndTurn
+    MaxTokens
+    MaxTurnRequests
+    Refusal
+    Cancelled
+    Unknown { raw: str }
+}
+
+/// Wire string for `StopReason`.
+pub fn StopReason.as_str(r: StopReason) -> str {
+    match r {
+        .EndTurn => "end_turn",
+        .MaxTokens => "max_tokens",
+        .MaxTurnRequests => "max_turn_requests",
+        .Refusal => "refusal",
+        .Cancelled => "cancelled",
+        .Unknown { raw } => raw.clone(),
+    }
+}
+
+/// Streamed update delivered via `session/update` notifications.
+@derive(Eq, Show)
+pub enum SessionUpdate {
+    UserMessageChunk { content: ContentBlock, message_id: Option<str> = .None }
+    AgentMessageChunk { content: ContentBlock, message_id: Option<str> = .None }
+    AgentThoughtChunk { content: ContentBlock, message_id: Option<str> = .None }
+    ToolCall { call: ToolCall }
+    ToolCallUpdate { update: ToolCallUpdate }
+    Plan { entries: Vec<PlanEntry> }
+    CurrentModeUpdate { current_mode_id: str }
+    SessionInfoUpdate { title: Option<str> = .None, raw: str }
+    ConfigOptionUpdate { raw: str }
+    AvailableCommandsUpdate { raw: str }
+    UsageUpdate { raw: str }
+    Unknown { kind: str, raw: str }
+}
+
+// Request and response payloads.
+
+@derive(Eq, Show)
+pub struct InitializeRequest {
+    pub protocol_version: u32 = PROTOCOL_VERSION
+    pub client_capabilities: ClientCapabilities = ClientCapabilities {}
+    pub client_info: Option<Implementation> = .None
+}
+
+@derive(Eq, Show)
+pub struct InitializeResponse {
+    pub protocol_version: u32
+    pub agent_capabilities: AgentCapabilities = AgentCapabilities {}
+    pub auth_methods: Vec<AuthMethod> = []
+    pub agent_info: Option<Implementation> = .None
+}
+
+@derive(Eq, Show)
+pub struct AuthenticateRequest {
+    pub method_id: str
+}
+
+@derive(Eq, Show)
+pub struct NewSessionRequest {
+    pub cwd: str
+    pub mcp_servers: Vec<McpServer> = []
+    pub additional_directories: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct NewSessionResponse {
+    pub session_id: str
+    pub modes: Option<SessionModeState> = .None
+    pub config_options_raw: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct LoadSessionRequest {
+    pub session_id: str
+    pub cwd: str
+    pub mcp_servers: Vec<McpServer> = []
+    pub additional_directories: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct LoadSessionResponse {
+    pub modes: Option<SessionModeState> = .None
+    pub config_options_raw: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct SetSessionModeRequest {
+    pub session_id: str
+    pub mode_id: str
+}
+
+/// Value supplied in `session/set_config_option` (ACP v1 select string or boolean).
+@derive(Eq, Show)
+pub enum ConfigOptionValue {
+    Select { value: str }
+    Bool { value: bool }
+}
+
+@derive(Eq, Show)
+pub struct SetSessionConfigOptionRequest {
+    pub session_id: str
+    pub config_id: str
+    pub value: ConfigOptionValue
+}
+
+@derive(Eq, Show)
+pub struct SetSessionConfigOptionResponse {
+    /// Validated, compact JSON array string for `configOptions`.
+    pub config_options_raw: str
+}
+
+@derive(Eq, Show)
+pub struct PromptRequest {
+    pub session_id: str
+    pub prompt: Vec<ContentBlock>
+}
+
+@derive(Eq, Show)
+pub struct PromptResponse {
+    pub stop_reason: StopReason
+}
+
+@derive(Eq, Show)
+pub struct RequestPermissionRequest {
+    pub session_id: str
+    pub tool_call: ToolCallUpdate
+    pub options: Vec<PermissionOption>
+}
+
+@derive(Eq, Show)
+pub struct RequestPermissionResponse {
+    pub outcome: PermissionOutcome
+}
+
+@derive(Eq, Show)
+pub struct ReadTextFileRequest {
+    pub session_id: str
+    pub path: str
+    pub line: Option<u64> = .None
+    pub limit: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct ReadTextFileResponse {
+    pub content: str
+}
+
+@derive(Eq, Show)
+pub struct WriteTextFileRequest {
+    pub session_id: str
+    pub path: str
+    pub content: str
+}
+
+@derive(Eq, Show)
+pub struct CreateTerminalRequest {
+    pub session_id: str
+    pub command: str
+    pub args: Vec<str> = []
+    pub env: Vec<EnvVariable> = []
+    pub cwd: Option<str> = .None
+    pub output_byte_limit: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct CreateTerminalResponse {
+    pub terminal_id: str
+}
+
+@derive(Eq, Show)
+pub struct TerminalOutputRequest {
+    pub session_id: str
+    pub terminal_id: str
+}
+
+@derive(Eq, Show)
+pub struct TerminalExitStatus {
+    pub exit_code: Option<i64> = .None
+    pub signal: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct TerminalOutputResponse {
+    pub output: str
+    pub truncated: bool = false
+    pub exit_status: Option<TerminalExitStatus> = .None
+}
+
+@derive(Eq, Show)
+pub struct TerminalRefRequest {
+    pub session_id: str
+    pub terminal_id: str
+}

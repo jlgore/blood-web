@@ -1,0 +1,66 @@
+/// Cross-platform executable discovery and ACP provider preset detection.
+namespace acp.stdio
+
+/// Result of checking whether one `acp.ProviderPreset` is installed on the host.
+@derive(Eq, Show)
+pub struct DetectedPreset {
+    pub preset: acp.ProviderPreset
+    pub executable: Option<str>
+    pub available: bool
+}
+
+/// Resolves `command` to a spawnable executable using Blood's `BinaryOnly` policy.
+///
+/// Only absolute directories in `PATH` are searched (relative entries like `.` are skipped).
+/// On Windows, uses `std.sys.which_for(..., .BinaryOnly)` so batch scripts (`.cmd`/`.bat`) that
+/// `SystemProcess` refuses to spawn directly are not falsely reported as available.
+pub fn resolve_executable(command: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = command.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, trimmed) {
+        return check_binary_candidate(flavor, trimmed)
+    }
+    let .Ok(path_env) = try std.os.env("PATH") else {
+        return .None
+    }
+    for dir in std.path.split_paths(path_env) {
+        if dir.is_empty() || !std.path.is_abs_in(flavor, dir) {
+            continue
+        }
+        let candidate = std.path.join_in(flavor, dir, trimmed)
+        if check_binary_candidate(flavor, candidate) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+/// Probes every preset in `acp.default_presets()` against the current `PATH`.
+pub fn detect_presets() -> Vec<DetectedPreset> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<DetectedPreset> = []
+    for preset in move acp.default_presets() {
+        let exe = resolve_executable(preset.command)
+        let available = exe is .Some(_)
+        out.push(DetectedPreset { preset: move preset, executable: exe, available })
+    }
+    out
+}
+
+priv fn check_binary_candidate(flavor: std.path.PathFlavor, path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        return std.sys.which_for(flavor, path, .BinaryOnly)
+    }
+    let .Ok(st) = try std.sys.Fs.stat(path) else {
+        return .None
+    }
+    if !(st.kind is .File) {
+        return .None
+    }
+    if (st.mode & 0o111u16) != 0u16 {
+        return .Some(path.clone())
+    }
+    .None
+}

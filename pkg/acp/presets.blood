@@ -1,0 +1,131 @@
+/// ACP adapter presets and pure UTF-8 / JSON text helpers.
+namespace acp
+
+/// Command specification for launching an ACP v1 stdio adapter.
+@derive(Eq, Show)
+pub struct AdapterSpec {
+    pub command: str
+    pub args: Vec<str> = []
+}
+
+/// Built-in ACP adapter preset.
+@derive(Eq, Show)
+pub struct ProviderPreset {
+    pub name: str
+    pub command: str
+    pub args: Vec<str> = []
+}
+
+/// Converts a `ProviderPreset` into an `AdapterSpec`.
+pub fn ProviderPreset.to_spec(p: ProviderPreset) -> AdapterSpec {
+    AdapterSpec { command: p.command.clone(), args: p.args.clone() }
+}
+
+/// Standard ACP v1 local adapter presets (matching Spinal Cut's provider catalog).
+pub fn default_presets() -> Vec<ProviderPreset> {
+    [
+        ProviderPreset { name: "OpenCode", command: "opencode", args: ["acp"] },
+        ProviderPreset { name: "Codex", command: "codex-acp", args: [] },
+        ProviderPreset { name: "Claude Code", command: "claude-agent-acp", args: [] },
+        ProviderPreset { name: "Gemini CLI", command: "gemini", args: ["--acp"] },
+        ProviderPreset { name: "Grok Build", command: "grok", args: ["agent", "stdio"] },
+        ProviderPreset { name: "Antigravity", command: "agy", args: ["acp"] },
+        ProviderPreset { name: "GitHub Copilot", command: "copilot", args: ["--acp", "--stdio"] },
+        ProviderPreset { name: "Goose", command: "goose", args: ["acp"] },
+    ]
+}
+
+/// Strips a single surrounding markdown code fence (e.g. ```` ```json ... ``` ````) after trimming.
+pub fn strip_code_fence(text: str) -> str {
+    let trimmed = text.trim()
+    let len = trimmed.len()
+    if len < 6 {
+        return trimmed.clone()
+    }
+    if trimmed.byte(0) != '`' || trimmed.byte(1) != '`' || trimmed.byte(2) != '`' {
+        return trimmed.clone()
+    }
+    let start: u64 = 3
+    if len >= 7
+        && (trimmed.byte(3) == 'j' || trimmed.byte(3) == 'J')
+        && (trimmed.byte(4) == 's' || trimmed.byte(4) == 'S')
+        && (trimmed.byte(5) == 'o' || trimmed.byte(5) == 'O')
+        && (trimmed.byte(6) == 'n' || trimmed.byte(6) == 'N')
+    {
+        start = 7
+    }
+    while start < len && is_ascii_ws(trimmed.byte(start)) {
+        start += 1
+    }
+    let end = len
+    if end >= start + 3
+        && trimmed.byte(end - 1) == '`'
+        && trimmed.byte(end - 2) == '`'
+        && trimmed.byte(end - 3) == '`'
+    {
+        end -= 3
+        while end > start && is_ascii_ws(trimmed.byte(end - 1)) {
+            end -= 1
+        }
+    }
+    std.text.from_utf8_lossy(trimmed[start..end])
+}
+
+/// Truncates `text` to at most `max_bytes` on a valid UTF-8 character boundary.
+pub fn truncate_utf8_prefix(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let end = max_bytes
+    while end > 0 && (text.byte(end) & 0xC0u8) == 0x80u8 {
+        end -= 1
+    }
+    std.text.from_utf8_lossy(text[0..end])
+}
+
+/// Retains at most the trailing `max_bytes` of `text` on a valid UTF-8 character boundary.
+pub fn truncate_utf8_suffix(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let start = text.len() - max_bytes
+    while start < text.len() && (text.byte(start) & 0xC0u8) == 0x80u8 {
+        start += 1
+    }
+    std.text.from_utf8_lossy(text[start..text.len()])
+}
+
+/// Validates `raw` as a single RFC 8259 JSON value and strips ASCII whitespace outside strings,
+/// guaranteeing zero embedded `\r` or `\n` bytes while preserving exact number lexemes.
+pub fn compact_json(raw: str) -> str fails { EncodeError } {
+    jsonrpc.validate_json_value_bytes(raw) catch {
+        err => fail EncodeError { message: err.message },
+    }
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let in_string = false
+    let escaped = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if in_string {
+            out.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+        } else if b == '"' {
+            in_string = true
+            out.push_byte(b)
+        } else if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}

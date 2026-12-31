@@ -1,0 +1,13 @@
+/// Native Blood ACP state-machine driver binary invoked by `anomalyco/tear` MBT suites.
+Package {
+    name: "acp.tear_driver"
+    src: "."
+    entry: "acp.tear_driver.main"
+    caps: [.Stdio]
+    test_caps: []
+    deps: [
+        Dep { name: "acp" }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "web.acp" }
+    ]
+}

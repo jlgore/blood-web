@@ -1,0 +1,435 @@
+/// Inbound message decoding and dispatch for `acp.Client`.
+namespace acp
+
+/// Feeds one complete NDJSON line from the agent and returns the resulting `Event`, if any.
+pub fn Client.feed(mut c: Client, line: [u8]) -> Option<Event> {
+    if c.phase is .Closed {
+        return .None
+    }
+    if line.len() > c.options.max_message_bytes {
+        queue_error(mut c, jsonrpc.Id.null(), jsonrpc.RpcError.invalid_request_msg("message exceeds max_message_bytes"))
+        return .Some(.ProtocolError { message: "inbound frame exceeds max_message_bytes" })
+    }
+    // Validate JSON syntax first so malformed input starting with `[` yields -32700, not -32600.
+    if (try jsonrpc.validate_json_value_bytes(line)) is .Err(err) {
+        queue_error(mut c, jsonrpc.Id.null(), jsonrpc.RpcError {
+            code: jsonrpc.ERR_PARSE_ERROR,
+            message: err.message.clone(),
+            data: .None,
+        })
+        return .Some(.ProtocolError { message: err.message })
+    }
+    if first_non_ws_byte(line) == .Some('[') {
+        queue_error(mut c, jsonrpc.Id.null(), jsonrpc.RpcError.invalid_request_msg("JSON-RPC batches are not supported in ACP v1"))
+        return .Some(.ProtocolError { message: "JSON-RPC batches are not supported in ACP v1" })
+    }
+    let opts = jsonrpc.Options.default().with_max_payload_bytes(c.options.max_message_bytes)
+    let msg = jsonrpc.parse_message_bytes_with(line, opts) catch {
+        err => {
+            if !looks_like_response(line) {
+                let code = if err.kind is .ParseError { jsonrpc.ERR_PARSE_ERROR } else { jsonrpc.ERR_INVALID_REQUEST }
+                queue_error(mut c, jsonrpc.Id.null(), jsonrpc.RpcError {
+                    code,
+                    message: err.message.clone(),
+                    data: .None,
+                })
+            }
+            return .Some(.ProtocolError { message: err.message })
+        }
+    }
+    match move msg {
+        .Response { response } => handle_response(mut c, move response),
+        .Notification { notification } => handle_notification(mut c, move notification),
+        .Request { request } => handle_inbound_request(mut c, move request),
+    }
+}
+
+priv fn handle_response(mut c: Client, move resp: jsonrpc.Response) -> Option<Event> {
+    let .Some(raw_id) = resp.id.as_i64() else {
+        return .Some(.ProtocolError { message: "received response with non-integer id" })
+    }
+    let req_id = RequestId { raw: raw_id }
+    let .Some(kind) = c.pending_requests.remove(req_id) else {
+        return .Some(.ProtocolError { message: "received response for unknown request id ${raw_id}" })
+    }
+    match move resp.outcome {
+        .Error { error } => {
+            if kind is .Initialize {
+                c.phase = .Uninitialized
+            } else if kind is .SessionPrompt { session_id } {
+                clear_active_prompt_for(mut c, req_id, session_id)
+            }
+            .Some(.RequestFailed { request: req_id, error })
+        },
+        .Result { raw } => decode_pending_result(mut c, req_id, move kind, raw),
+    }
+}
+
+priv fn decode_pending_result(
+    mut c: Client,
+    req_id: RequestId,
+    move kind: PendingKind,
+    raw: str,
+) -> Option<Event> {
+    match move kind {
+        .Initialize => {
+            let res = decode_initialize_response(raw) catch {
+                err => {
+                    c.phase = .Uninitialized
+                    return .Some(.ResponseDecodeError { request: req_id, message: "invalid initialize response: ${err.message}" })
+                }
+            }
+            if res.protocol_version != PROTOCOL_VERSION {
+                c.phase = .Closed
+                return .Some(.ResponseDecodeError {
+                    request: req_id,
+                    message: "unsupported ACP protocolVersion ${res.protocol_version} (expected ${PROTOCOL_VERSION})",
+                })
+            }
+            c.agent_capabilities = res.agent_capabilities
+            c.agent_info = res.agent_info.clone()
+            c.auth_methods = res.auth_methods.clone()
+            c.phase = .Ready
+            .Some(.Initialized { request: req_id, response: move res })
+        },
+        .Authenticate => .Some(.Authenticated { request: req_id }),
+        .SessionNew => {
+            let res = decode_new_session_response(raw) catch {
+                err => return .Some(.ResponseDecodeError { request: req_id, message: "invalid session/new response: ${err.message}" }),
+            }
+            if res.session_id.is_empty() {
+                return .Some(.ResponseDecodeError { request: req_id, message: "session/new returned empty sessionId" })
+            }
+            c.active_session = .Some(res.session_id.clone())
+            .Some(.SessionCreated { request: req_id, response: move res })
+        },
+        .SessionLoad { session_id } => {
+            let res = decode_load_session_response(raw) catch {
+                err => return .Some(.ResponseDecodeError { request: req_id, message: "invalid session/load response: ${err.message}" }),
+            }
+            c.active_session = .Some(session_id.clone())
+            .Some(.SessionLoaded { request: req_id, session_id, response: move res })
+        },
+        .SessionSetMode { session_id, mode_id } => .Some(.SessionModeSet { request: req_id, session_id, mode_id }),
+        .SessionSetConfigOption { session_id } => {
+            let res = decode_set_session_config_option_response(raw) catch {
+                err => return .Some(.ResponseDecodeError {
+                    request: req_id,
+                    message: "invalid session/set_config_option response: ${err.message}",
+                }),
+            }
+            .Some(.ConfigOptionSet { request: req_id, session_id, response: move res })
+        },
+        .SessionPrompt { session_id } => {
+            clear_active_prompt_for(mut c, req_id, session_id)
+            let res = decode_prompt_response(raw) catch {
+                err => return .Some(.ResponseDecodeError { request: req_id, message: "invalid session/prompt response: ${err.message}" }),
+            }
+            .Some(.PromptFinished { request: req_id, session_id, stop_reason: res.stop_reason })
+        },
+        .Custom => .Some(.CustomResponse { request: req_id, raw_result: raw.clone() }),
+    }
+}
+
+priv fn handle_notification(mut c: Client, move note: jsonrpc.Notification) -> Option<Event> {
+    if note.method == METHOD_SESSION_UPDATE {
+        let .Some(raw) = note.params else {
+            return .Some(.ProtocolError { message: "session/update notification missing params" })
+        }
+        let (session_id, update) = decode_session_notification(raw) catch {
+            err => return .Some(.ProtocolError { message: "invalid session/update: ${err.message}" }),
+        }
+        return .Some(.SessionUpdate { session_id, update })
+    }
+    if note.method == METHOD_CANCEL_REQUEST {
+        let .Some(raw) = note.params else { return .None }
+        let .Ok(rpc_id) = try decode_cancel_request_notification(raw) else { return .None }
+        if take_permission_by_rpc_id(mut c, rpc_id) is .Some((perm_id, perm)) {
+            queue_error(mut c, perm.rpc_id, jsonrpc.RpcError {
+                code: ERR_REQUEST_CANCELLED,
+                message: "Request cancelled",
+                data: .None,
+            })
+            return .Some(.PermissionCancelled { id: perm_id, session_id: perm.session_id })
+        }
+        if take_inbound_by_rpc_id(mut c, rpc_id) is .Some((inb_id, inb_rpc_id)) {
+            queue_error(mut c, inb_rpc_id, jsonrpc.RpcError {
+                code: ERR_REQUEST_CANCELLED,
+                message: "Request cancelled",
+                data: .None,
+            })
+            return .Some(.InboundRequestCancelled { id: inb_id })
+        }
+        return .None
+    }
+    .Some(.CustomNotification { method: note.method, params_raw: note.params })
+}
+
+priv fn handle_inbound_request(mut c: Client, move req: jsonrpc.Request) -> Option<Event> {
+    if has_live_inbound_rpc_id(c, req.id) {
+        queue_error(mut c, req.id, jsonrpc.RpcError.invalid_request_msg("duplicate in-flight request id"))
+        return .Some(.ProtocolError { message: "duplicate inbound JSON-RPC request id" })
+    }
+    if req.method == METHOD_SESSION_REQUEST_PERMISSION {
+        return handle_permission_request(mut c, move req)
+    }
+    if req.method == METHOD_FS_READ_TEXT_FILE {
+        if !c.options.capabilities.fs.read_text_file {
+            queue_error(mut c, req.id, jsonrpc.RpcError.method_not_found_name(req.method))
+            return .None
+        }
+        let .Some(raw) = req.params else {
+            queue_error(mut c, req.id, jsonrpc.RpcError.invalid_params("missing params"))
+            return .None
+        }
+        let decoded = decode_read_text_file_request(raw) catch {
+            err => { queue_error(mut c, req.id, jsonrpc.RpcError.invalid_params(err.message)); return .None }
+        }
+        let .Some(id) = try_push_inbound(mut c, move req.id) else { return .None }
+        return .Some(.FsReadRequested { id, request: move decoded })
+    }
+    if req.method == METHOD_FS_WRITE_TEXT_FILE {
+        if !c.options.capabilities.fs.write_text_file {
+            queue_error(mut c, req.id, jsonrpc.RpcError.method_not_found_name(req.method))
+            return .None
+        }
+        let .Some(raw) = req.params else {
+            queue_error(mut c, req.id, jsonrpc.RpcError.invalid_params("missing params"))
+            return .None
+        }
+        let decoded = decode_write_text_file_request(raw) catch {
+            err => { queue_error(mut c, req.id, jsonrpc.RpcError.invalid_params(err.message)); return .None }
+        }
+        let .Some(id) = try_push_inbound(mut c, move req.id) else { return .None }
+        return .Some(.FsWriteRequested { id, request: move decoded })
+    }
+    if req.method == METHOD_TERMINAL_CREATE
+        || req.method == METHOD_TERMINAL_OUTPUT
+        || req.method == METHOD_TERMINAL_WAIT_FOR_EXIT
+        || req.method == METHOD_TERMINAL_KILL
+        || req.method == METHOD_TERMINAL_RELEASE
+    {
+        return handle_terminal_request(mut c, move req)
+    }
+    if !c.options.allow_custom_requests {
+        queue_error(mut c, req.id, jsonrpc.RpcError.method_not_found_name(req.method))
+        return .None
+    }
+    let .Some(id) = try_push_inbound(mut c, move req.id) else { return .None }
+    .Some(.CustomRequest { id, method: req.method, params_raw: req.params })
+}
+
+priv fn handle_permission_request(mut c: Client, move req: jsonrpc.Request) -> Option<Event> {
+    let .Some(raw) = req.params else {
+        queue_error(mut c, req.id, jsonrpc.RpcError.invalid_params("missing permission params"))
+        return .None
+    }
+    let decoded = decode_request_permission_request(raw) catch {
+        err => {
+            queue_error(mut c, req.id, jsonrpc.RpcError.invalid_params(err.message))
+            return .None
+        }
+    }
+    if c.options.reject_all_permissions {
+        queue_permission_response(mut c, req.id, .Cancelled)
+        return .None
+    }
+    if c.options.auto_cancel_permissions_on_idle {
+        let allowed = match c.active_prompt {
+            .Some(ap) => !ap.cancelling && ap.session_id == decoded.session_id,
+            .None => false,
+        }
+        if !allowed {
+            queue_permission_response(mut c, req.id, .Cancelled)
+            return .None
+        }
+    }
+    // Bound option count and reject ambiguous duplicate optionIds BEFORE applying PermissionFilter.
+    if decoded.options.len() > MAX_PERMISSION_OPTIONS {
+        queue_permission_response(mut c, req.id, .Cancelled)
+        return .Some(.ProtocolError { message: "permission request exceeded MAX_PERMISSION_OPTIONS" })
+    }
+    if has_duplicate_option_id(decoded.options) {
+        queue_permission_response(mut c, req.id, .Cancelled)
+        return .Some(.ProtocolError { message: "permission request contained duplicate optionId" })
+    }
+    let filtered: Vec<PermissionOption> = []
+    let allowed_ids: Vec<str> = []
+    for opt in move decoded.options {
+        let keep = match c.options.permission_filter {
+            .All => true,
+            .OnceOnly => opt.kind.is_once(),
+        }
+        if keep {
+            allowed_ids.push(opt.option_id.clone())
+            filtered.push(move opt)
+        }
+    }
+    if filtered.is_empty() || c.pending_permissions.len() >= c.options.max_pending_permissions {
+        queue_permission_response(mut c, req.id, .Cancelled)
+        return .None
+    }
+    let perm_id = PermissionId { generation: c.options.generation, seq: c.next_perm_seq }
+    c.next_perm_seq += 1u64
+    let sid = decoded.session_id.clone()
+    c.pending_permissions.insert(perm_id, PendingPermission {
+        rpc_id: move req.id,
+        session_id: sid,
+        allowed_option_ids: move allowed_ids,
+    })
+    .Some(.PermissionRequested {
+        id: perm_id,
+        request: RequestPermissionRequest {
+            session_id: decoded.session_id,
+            tool_call: decoded.tool_call,
+            options: move filtered,
+        },
+    })
+}
+
+priv fn handle_terminal_request(mut c: Client, move req: jsonrpc.Request) -> Option<Event> {
+    if !c.options.capabilities.terminal {
+        queue_error(mut c, req.id, jsonrpc.RpcError.method_not_found_name(req.method))
+        return .None
+    }
+    let .Some(raw) = req.params else {
+        queue_error(mut c, req.id, jsonrpc.RpcError.invalid_params("missing terminal params"))
+        return .None
+    }
+    if req.method == METHOD_TERMINAL_CREATE {
+        let decoded = decode_create_terminal_request(raw) catch {
+            err => { queue_error(mut c, req.id, jsonrpc.RpcError.invalid_params(err.message)); return .None }
+        }
+        let .Some(id) = try_push_inbound(mut c, move req.id) else { return .None }
+        return .Some(.TerminalCreateRequested { id, request: move decoded })
+    }
+    let decoded = decode_terminal_ref_request(raw) catch {
+        err => { queue_error(mut c, req.id, jsonrpc.RpcError.invalid_params(err.message)); return .None }
+    }
+    let .Some(id) = try_push_inbound(mut c, move req.id) else { return .None }
+    if req.method == METHOD_TERMINAL_OUTPUT {
+        return .Some(.TerminalOutputRequested { id, request: move decoded })
+    }
+    if req.method == METHOD_TERMINAL_WAIT_FOR_EXIT {
+        return .Some(.TerminalWaitRequested { id, request: move decoded })
+    }
+    if req.method == METHOD_TERMINAL_KILL {
+        return .Some(.TerminalKillRequested { id, request: move decoded })
+    }
+    .Some(.TerminalReleaseRequested { id, request: move decoded })
+}
+
+priv fn clear_active_prompt_for(mut c: Client, req_id: RequestId, session_id: str) {
+    if c.active_prompt is .Some(ap) && ap.request == req_id {
+        c.active_prompt = .None
+    }
+    let _ = cancel_permissions_for_session(mut c, session_id)
+}
+
+priv fn has_live_inbound_rpc_id(c: Client, id: jsonrpc.Id) -> bool {
+    for p in c.pending_permissions.values_view() {
+        if p.rpc_id == id { return true }
+    }
+    for rpc_id in c.pending_inbound.values_view() {
+        if rpc_id == id { return true }
+    }
+    false
+}
+
+priv fn try_push_inbound(mut c: Client, move rpc_id: jsonrpc.Id) -> Option<InboundId> {
+    if c.pending_inbound.len() >= c.options.max_pending_inbound {
+        queue_error(mut c, rpc_id, jsonrpc.RpcError.internal_error("too many pending inbound requests"))
+        return .None
+    }
+    let id = InboundId { raw: c.next_inbound_id }
+    c.next_inbound_id += 1u64
+    c.pending_inbound.insert(id, move rpc_id)
+    .Some(id)
+}
+
+priv fn take_permission_by_rpc_id(mut c: Client, rpc_id: jsonrpc.Id) -> Option<(PermissionId, PendingPermission)> {
+    let keys = c.pending_permissions.keys_view()
+    let vals = c.pending_permissions.values_view()
+    let found: Option<PermissionId> = .None
+    for i in 0..vals.len() {
+        if vals[i].rpc_id == rpc_id {
+            found = .Some(keys[i])
+            break
+        }
+    }
+    let .Some(pid) = found else { return .None }
+    let .Some(perm) = c.pending_permissions.remove(pid) else { return .None }
+    .Some((pid, move perm))
+}
+
+priv fn take_inbound_by_rpc_id(mut c: Client, rpc_id: jsonrpc.Id) -> Option<(InboundId, jsonrpc.Id)> {
+    let keys = c.pending_inbound.keys_view()
+    let vals = c.pending_inbound.values_view()
+    let found: Option<InboundId> = .None
+    for i in 0..vals.len() {
+        if vals[i] == rpc_id {
+            found = .Some(keys[i])
+            break
+        }
+    }
+    let .Some(id) = found else { return .None }
+    let .Some(removed) = c.pending_inbound.remove(id) else { return .None }
+    .Some((id, move removed))
+}
+
+priv fn cancel_permissions_for_session(mut c: Client, session_id: str) -> u64 {
+    let to_cancel: Vec<PermissionId> = []
+    let keys = c.pending_permissions.keys_view()
+    let vals = c.pending_permissions.values_view()
+    for i in 0..vals.len() {
+        if vals[i].session_id == session_id {
+            to_cancel.push(keys[i])
+        }
+    }
+    let cancelled: u64 = 0
+    for pid in to_cancel {
+        if c.pending_permissions.remove(pid) is .Some(p) {
+            queue_permission_response(mut c, p.rpc_id, .Cancelled)
+            cancelled += 1
+        }
+    }
+    cancelled
+}
+
+priv fn has_duplicate_option_id(opts: [PermissionOption]) -> bool {
+    let seen = Set.new<str>()
+    for opt in opts {
+        if !seen.insert(opt.option_id.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_str(xs: [str], needle: str) -> bool {
+    for item in xs {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn first_non_ws_byte(bytes: [u8]) -> Option<u8> {
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+priv fn looks_like_response(line: [u8]) -> bool {
+    let c = std.json.Cursor.new(line)
+    let .Ok(kind) = try c.kind() else { return false }
+    if !(kind is .Object) { return false }
+    let has_method = (try c.opt_field("method")).ok() is .Some(.Some(_))
+    if has_method { return false }
+    let has_result = (try c.opt_field("result")).ok() is .Some(.Some(_))
+    let has_error = (try c.opt_field("error")).ok() is .Some(.Some(_))
+    has_result || has_error
+}

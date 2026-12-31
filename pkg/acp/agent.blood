@@ -1,0 +1,489 @@
+/// Pure, sans-I/O ACP v1 agent state machine layered on `pkg/jsonrpc`.
+///
+/// Mirrors `mcp.Session`: answers `initialize` directly, validates session methods, yields
+/// typed `Agent.Event` values to your loop, and supports bidirectional `session/update`
+/// notifications and `session/request_permission` requests back to the client.
+namespace acp
+
+/// Handle identifying one in-flight client -> agent request in `Agent`.
+@derive(Copy, Eq, Hash, Show)
+pub struct AgentCallId {
+    priv raw: u64
+}
+
+/// Configuration for `Agent`.
+@derive(Eq, Show)
+pub struct Agent.Options {
+    pub agent_info: Implementation
+    pub capabilities: AgentCapabilities = AgentCapabilities {}
+    pub auth_methods: Vec<AuthMethod> = []
+    pub max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES
+    pub max_in_flight: u64 = DEFAULT_MAX_PENDING_REQUESTS
+    pub max_pending_permissions: u64 = DEFAULT_MAX_PENDING_PERMISSIONS
+}
+
+/// Creates `Agent.Options` with `name` and `version`.
+pub fn Agent.Options.new(move name: str, move version: str) -> Agent.Options {
+    Agent.Options {
+        agent_info: Implementation { name, version },
+    }
+}
+
+/// Application-level event yielded by `Agent.feed`.
+@derive(Eq, Show)
+pub enum Agent.Event {
+    Initialized { client_capabilities: ClientCapabilities, client_info: Option<Implementation> }
+    Authenticate { call: AgentCallId, method_id: str }
+    NewSession { call: AgentCallId, request: NewSessionRequest }
+    LoadSession { call: AgentCallId, request: LoadSessionRequest }
+    SetSessionMode { call: AgentCallId, request: SetSessionModeRequest }
+    SetConfigOption { call: AgentCallId, request: SetSessionConfigOptionRequest }
+    Prompt { call: AgentCallId, request: PromptRequest }
+    Cancel { session_id: str }
+    CallCancelled { call: AgentCallId, request_id: jsonrpc.Id }
+    PermissionAnswered { request: RequestId, session_id: str, outcome: PermissionOutcome }
+    ClientRequestFailed { request: RequestId, error: jsonrpc.RpcError }
+    CustomRequest { call: AgentCallId, method: str, params_raw: Option<str> }
+    CustomNotification { method: str, params_raw: Option<str> }
+    ProtocolError { message: str }
+}
+
+priv struct PendingAgentPermission {
+    priv session_id: str
+    priv allowed_option_ids: Vec<str>
+}
+
+/// Pure, sans-I/O ACP v1 agent state machine.
+pub struct Agent {
+    priv options: Agent.Options
+    priv phase: Phase
+    priv client_capabilities: ClientCapabilities
+    priv client_info: Option<Implementation>
+    priv next_call_id: u64
+    priv next_req_id: i64
+    priv pending_calls: Map<AgentCallId, jsonrpc.Id>
+    priv pending_permissions: Map<RequestId, PendingAgentPermission>
+    priv outbound: Vec<Outbound>
+}
+
+/// Validates `options` and constructs a new `Agent` in `Phase.Uninitialized`.
+pub fn Agent.new(move options: Agent.Options) -> Agent fails { InvalidConfig } {
+    if options.agent_info.name.is_empty() {
+        fail InvalidConfig { message: "agent_info.name must not be empty" }
+    }
+    if options.max_message_bytes == 0 || options.max_message_bytes > jsonrpc.MAX_SAFE_PAYLOAD_BYTES {
+        fail InvalidConfig { message: "invalid max_message_bytes" }
+    }
+    if options.max_in_flight == 0 || options.max_pending_permissions == 0 {
+        fail InvalidConfig { message: "pending limits must be greater than 0" }
+    }
+    Agent {
+        options,
+        phase: .Uninitialized,
+        client_capabilities: ClientCapabilities {},
+        client_info: .None,
+        next_call_id: 1u64,
+        next_req_id: 1i64,
+        pending_calls: Map.new<AgentCallId, jsonrpc.Id>(),
+        pending_permissions: Map.new<RequestId, PendingAgentPermission>(),
+        outbound: [],
+    }
+}
+
+pub fn Agent.phase(a: Agent) -> Phase { a.phase }
+pub fn Agent.max_message_bytes(a: Agent) -> u64 { a.options.max_message_bytes }
+pub fn Agent.has_outbound(a: Agent) -> bool { !a.outbound.is_empty() }
+pub fn Agent.client_capabilities(a: Agent) -> ClientCapabilities { a.client_capabilities }
+
+/// Drains and returns all queued outbound JSON-RPC frames in FIFO order.
+pub fn Agent.take_outbound(mut a: Agent) -> Vec<Outbound> {
+    std.mem.replace<Vec<Outbound>>(mut a.outbound, [])
+}
+
+/// Queues a `-32600` error response after the transport discarded an overlong line.
+pub fn Agent.reject_oversized(mut a: Agent) {
+    agent_queue_error(mut a, jsonrpc.Id.null(), jsonrpc.RpcError.invalid_request_msg("message exceeds max_message_bytes"))
+}
+
+/// Queues a `session/update` notification to the client.
+pub fn Agent.notify_update(mut a: Agent, session_id: str, update: SessionUpdate) fails { EncodeError } {
+    let params = encode_session_notification(session_id, update)
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_notification_raw_into(METHOD_SESSION_UPDATE, .Some(params), mut out) catch {
+        err => fail EncodeError { message: err.message },
+    }
+    if out.len() > a.options.max_message_bytes {
+        fail EncodeError { message: "outbound session/update exceeds max_message_bytes" }
+    }
+    a.outbound.push(Outbound { kind: .Notification, bytes: move out })
+}
+
+/// Queues a `session/request_permission` request to the client and returns its `RequestId`.
+///
+/// Rejects duplicate `optionId` values and enforces `max_pending_permissions`.
+pub fn Agent.request_permission(
+    mut a: Agent,
+    req: RequestPermissionRequest,
+) -> RequestId fails { InvalidConfig, TooManyPending, EncodeError } {
+    if a.pending_permissions.len() >= a.options.max_pending_permissions {
+        fail TooManyPending { message: "max_pending_permissions limit reached" }
+    }
+    if req.options.len() > MAX_PERMISSION_OPTIONS {
+        fail InvalidConfig { message: "permission options exceed MAX_PERMISSION_OPTIONS" }
+    }
+    if has_duplicate_option_id(req.options) {
+        fail InvalidConfig { message: "permission options must have distinct optionId values" }
+    }
+    let raw_id = a.next_req_id
+    a.next_req_id += 1i64
+    let id = RequestId { raw: raw_id }
+    let allowed_ids: Vec<str> = []
+    for opt in req.options {
+        allowed_ids.push(opt.option_id.clone())
+    }
+    let sid = req.session_id.clone()
+    let params = encode_request_permission_request(req)
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_request_raw_into(jsonrpc.Id.int(raw_id), METHOD_SESSION_REQUEST_PERMISSION, .Some(params), mut out) catch {
+        err => fail EncodeError { message: err.message },
+    }
+    if out.len() > a.options.max_message_bytes {
+        fail EncodeError { message: "outbound permission request exceeds max_message_bytes" }
+    }
+    a.pending_permissions.insert(id, PendingAgentPermission {
+        session_id: sid,
+        allowed_option_ids: move allowed_ids,
+    })
+    a.outbound.push(Outbound { kind: .Request, bytes: move out })
+    id
+}
+
+/// Replies to a `NewSession` call.
+pub fn Agent.reply_new_session(mut a: Agent, call: AgentCallId, res: NewSessionResponse) -> ReplyStatus fails { EncodeError } {
+    agent_reply_json(mut a, call, encode_new_session_response(res))?
+}
+
+/// Replies to a `LoadSession` call.
+pub fn Agent.reply_load_session(mut a: Agent, call: AgentCallId, res: LoadSessionResponse) -> ReplyStatus fails { EncodeError } {
+    agent_reply_json(mut a, call, encode_load_session_response(res))?
+}
+
+/// Replies to a `SetConfigOption` call with the resulting `configOptions` JSON array.
+pub fn Agent.reply_config_options(
+    mut a: Agent,
+    call: AgentCallId,
+    res: SetSessionConfigOptionResponse,
+) -> ReplyStatus fails { EncodeError } {
+    let body = encode_set_session_config_option_response(res)?
+    agent_reply_json(mut a, call, body)?
+}
+
+/// Replies to a `Prompt` call with `stop_reason`.
+pub fn Agent.reply_prompt(mut a: Agent, call: AgentCallId, stop_reason: StopReason) -> ReplyStatus fails { EncodeError } {
+    agent_reply_json(mut a, call, encode_prompt_response(PromptResponse { stop_reason: stop_reason.clone() }))?
+}
+
+/// Replies `{}` to an `Authenticate` or `SetSessionMode` call.
+pub fn Agent.reply_empty(mut a: Agent, call: AgentCallId) -> ReplyStatus fails { EncodeError } {
+    agent_reply_json(mut a, call, "{}")?
+}
+
+/// Validates, compacts, and queues raw JSON as the reply to `call` (preserving `call` on error).
+pub fn Agent.reply_raw(mut a: Agent, call: AgentCallId, raw_result: str) -> ReplyStatus fails { EncodeError } {
+    let compact = compact_json(raw_result)?
+    agent_reply_json(mut a, call, compact)?
+}
+
+/// Replies with a JSON-RPC error to a call.
+///
+/// Compacts `err.data` and checks `max_message_bytes` before consuming `call`.
+pub fn Agent.reply_error(mut a: Agent, call: AgentCallId, err: jsonrpc.RpcError) -> ReplyStatus fails { EncodeError } {
+    let .Some(rpc_id) = a.pending_calls.get_view(call) else { return .Unknown }
+    let sanitized = compact_rpc_error(err)?
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(rpc_id, sanitized, mut out)
+    if out.len() > a.options.max_message_bytes {
+        fail EncodeError { message: "outbound error response exceeds max_message_bytes" }
+    }
+    let _ = a.pending_calls.remove(call)
+    a.outbound.push(Outbound { kind: .Response, bytes: move out })
+    .Queued
+}
+
+/// Feeds one complete NDJSON line from the client and returns the resulting `Agent.Event`, if any.
+pub fn Agent.feed(mut a: Agent, line: [u8]) -> Option<Agent.Event> {
+    if line.len() > a.options.max_message_bytes {
+        a.reject_oversized()
+        return .Some(.ProtocolError { message: "inbound frame exceeds max_message_bytes" })
+    }
+    if (try jsonrpc.validate_json_value_bytes(line)) is .Err(err) {
+        agent_queue_error(mut a, jsonrpc.Id.null(), jsonrpc.RpcError {
+            code: jsonrpc.ERR_PARSE_ERROR,
+            message: err.message.clone(),
+            data: .None,
+        })
+        return .Some(.ProtocolError { message: err.message })
+    }
+    if first_non_ws_byte(line) == .Some('[') {
+        agent_queue_error(mut a, jsonrpc.Id.null(), jsonrpc.RpcError.invalid_request_msg("JSON-RPC batches are not supported in ACP v1"))
+        return .Some(.ProtocolError { message: "JSON-RPC batches are not supported in ACP v1" })
+    }
+    let opts = jsonrpc.Options.default().with_max_payload_bytes(a.options.max_message_bytes)
+    let msg = jsonrpc.parse_message_bytes_with(line, opts) catch {
+        err => {
+            if !looks_like_response(line) {
+                let code = if err.kind is .ParseError { jsonrpc.ERR_PARSE_ERROR } else { jsonrpc.ERR_INVALID_REQUEST }
+                agent_queue_error(mut a, jsonrpc.Id.null(), jsonrpc.RpcError {
+                    code,
+                    message: err.message.clone(),
+                    data: .None,
+                })
+            }
+            return .Some(.ProtocolError { message: err.message })
+        }
+    }
+    match move msg {
+        .Request { request } => agent_handle_request(mut a, move request),
+        .Notification { notification } => agent_handle_notification(mut a, move notification),
+        .Response { response } => agent_handle_response(mut a, move response),
+    }
+}
+
+priv fn agent_handle_request(mut a: Agent, move req: jsonrpc.Request) -> Option<Agent.Event> {
+    if has_live_agent_call_rpc_id(a, req.id) {
+        agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_request_msg("duplicate in-flight request id"))
+        return .Some(.ProtocolError { message: "duplicate inbound JSON-RPC request id" })
+    }
+    if req.method == METHOD_INITIALIZE {
+        let .Some(raw) = req.params else {
+            agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_params("initialize requires params"))
+            return .None
+        }
+        let decoded = decode_initialize_request(raw) catch {
+            err => { agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_params(err.message)); return .None }
+        }
+        a.client_capabilities = decoded.client_capabilities
+        a.client_info = decoded.client_info.clone()
+        a.phase = .Ready
+        let res = InitializeResponse {
+            protocol_version: PROTOCOL_VERSION,
+            agent_capabilities: a.options.capabilities,
+            auth_methods: a.options.auth_methods.clone(),
+            agent_info: .Some(a.options.agent_info.clone()),
+        }
+        if (try agent_queue_result_raw(mut a, req.id, encode_initialize_response(res))) is .Err(err) {
+            return .Some(.ProtocolError { message: err.message })
+        }
+        return .Some(.Initialized {
+            client_capabilities: decoded.client_capabilities,
+            client_info: decoded.client_info,
+        })
+    }
+    if !(a.phase is .Ready) {
+        agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_request_msg("initialize must complete first"))
+        return .None
+    }
+    if a.pending_calls.len() >= a.options.max_in_flight {
+        agent_queue_error(mut a, req.id, jsonrpc.RpcError.internal_error("too many in-flight requests"))
+        return .None
+    }
+    if req.method == METHOD_AUTHENTICATE {
+        let .Some(raw) = req.params else {
+            agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_params("missing authenticate params"))
+            return .None
+        }
+        let c = std.json.Cursor.new(raw)
+        let mid_f = c.field("methodId") catch {
+            bad => { agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_params(bad.format())); return .None }
+        }
+        let method_id = mid_f.as_str() catch {
+            bad => { agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_params(bad.format())); return .None }
+        }
+        let call = push_agent_call(mut a, move req.id)
+        return .Some(.Authenticate { call, method_id })
+    }
+    if req.method == METHOD_SESSION_NEW {
+        let .Some(raw) = req.params else {
+            agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_params("missing session/new params"))
+            return .None
+        }
+        let decoded = decode_new_session_request(raw) catch {
+            err => { agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_params(err.message)); return .None }
+        }
+        let call = push_agent_call(mut a, move req.id)
+        return .Some(.NewSession { call, request: move decoded })
+    }
+    if req.method == METHOD_SESSION_LOAD {
+        if !a.options.capabilities.load_session {
+            agent_queue_error(mut a, req.id, jsonrpc.RpcError.method_not_found_name(req.method))
+            return .None
+        }
+        let .Some(raw) = req.params else {
+            agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_params("missing session/load params"))
+            return .None
+        }
+        let decoded = decode_load_session_request(raw) catch {
+            err => { agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_params(err.message)); return .None }
+        }
+        let call = push_agent_call(mut a, move req.id)
+        return .Some(.LoadSession { call, request: move decoded })
+    }
+    if req.method == METHOD_SESSION_SET_MODE {
+        let .Some(raw) = req.params else {
+            agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_params("missing session/set_mode params"))
+            return .None
+        }
+        let decoded = decode_set_session_mode_request(raw) catch {
+            err => { agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_params(err.message)); return .None }
+        }
+        let call = push_agent_call(mut a, move req.id)
+        return .Some(.SetSessionMode { call, request: move decoded })
+    }
+    if req.method == METHOD_SESSION_SET_CONFIG_OPTION {
+        let .Some(raw) = req.params else {
+            agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_params("missing session/set_config_option params"))
+            return .None
+        }
+        let decoded = decode_set_session_config_option_request(raw) catch {
+            err => { agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_params(err.message)); return .None }
+        }
+        let call = push_agent_call(mut a, move req.id)
+        return .Some(.SetConfigOption { call, request: move decoded })
+    }
+    if req.method == METHOD_SESSION_PROMPT {
+        let .Some(raw) = req.params else {
+            agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_params("missing session/prompt params"))
+            return .None
+        }
+        let decoded = decode_prompt_request(raw) catch {
+            err => { agent_queue_error(mut a, req.id, jsonrpc.RpcError.invalid_params(err.message)); return .None }
+        }
+        let call = push_agent_call(mut a, move req.id)
+        return .Some(.Prompt { call, request: move decoded })
+    }
+    let call = push_agent_call(mut a, move req.id)
+    .Some(.CustomRequest { call, method: req.method, params_raw: req.params })
+}
+
+priv fn agent_handle_notification(mut a: Agent, move note: jsonrpc.Notification) -> Option<Agent.Event> {
+    if note.method == METHOD_SESSION_CANCEL {
+        let .Some(raw) = note.params else {
+            return .Some(.ProtocolError { message: "session/cancel missing params" })
+        }
+        let session_id = decode_cancel_notification(raw) catch {
+            err => return .Some(.ProtocolError { message: "invalid session/cancel: ${err.message}" }),
+        }
+        return .Some(.Cancel { session_id })
+    }
+    if note.method == METHOD_CANCEL_REQUEST {
+        let .Some(raw) = note.params else { return .None }
+        let .Ok(rpc_id) = try decode_cancel_request_notification(raw) else { return .None }
+        if take_agent_call_by_rpc_id(mut a, rpc_id) is .Some((call_id, call_rpc_id)) {
+            agent_queue_error(mut a, call_rpc_id, jsonrpc.RpcError {
+                code: ERR_REQUEST_CANCELLED,
+                message: "Request cancelled",
+                data: .None,
+            })
+            return .Some(.CallCancelled { call: call_id, request_id: call_rpc_id })
+        }
+        return .None
+    }
+    .Some(.CustomNotification { method: note.method, params_raw: note.params })
+}
+
+priv fn agent_handle_response(mut a: Agent, move resp: jsonrpc.Response) -> Option<Agent.Event> {
+    let .Some(raw_id) = resp.id.as_i64() else {
+        return .Some(.ProtocolError { message: "received client response with non-integer id" })
+    }
+    let req_id = RequestId { raw: raw_id }
+    let .Some(perm) = a.pending_permissions.remove(req_id) else {
+        return .Some(.ProtocolError { message: "received response for unknown agent request id ${raw_id}" })
+    }
+    match move resp.outcome {
+        .Error { error } => .Some(.ClientRequestFailed { request: req_id, error }),
+        .Result { raw } => {
+            let res = decode_request_permission_response(raw) catch {
+                err => return .Some(.ProtocolError { message: "invalid permission response: ${err.message}" }),
+            }
+            if res.outcome is .Selected { option_id } && !has_str(perm.allowed_option_ids, option_id) {
+                return .Some(.ProtocolError {
+                    message: "client selected unoffered permission optionId '${option_id}'",
+                })
+            }
+            .Some(.PermissionAnswered { request: req_id, session_id: perm.session_id, outcome: res.outcome })
+        }
+    }
+}
+
+priv fn has_live_agent_call_rpc_id(a: Agent, id: jsonrpc.Id) -> bool {
+    for rpc_id in a.pending_calls.values_view() {
+        if rpc_id == id { return true }
+    }
+    false
+}
+
+priv fn push_agent_call(mut a: Agent, move rpc_id: jsonrpc.Id) -> AgentCallId {
+    let id = AgentCallId { raw: a.next_call_id }
+    a.next_call_id += 1u64
+    a.pending_calls.insert(id, move rpc_id)
+    id
+}
+
+priv fn take_agent_call_by_rpc_id(mut a: Agent, rpc_id: jsonrpc.Id) -> Option<(AgentCallId, jsonrpc.Id)> {
+    let keys = a.pending_calls.keys_view()
+    let vals = a.pending_calls.values_view()
+    let found: Option<AgentCallId> = .None
+    for i in 0..vals.len() {
+        if vals[i] == rpc_id {
+            found = .Some(keys[i])
+            break
+        }
+    }
+    let .Some(id) = found else { return .None }
+    let .Some(removed) = a.pending_calls.remove(id) else { return .None }
+    .Some((id, move removed))
+}
+
+priv fn agent_reply_json(mut a: Agent, call: AgentCallId, compact_body: str) -> ReplyStatus fails { EncodeError } {
+    let .Some(rpc_id) = a.pending_calls.get_view(call) else { return .Unknown }
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_result_raw_into(rpc_id, compact_body, mut out) catch {
+        err => fail EncodeError { message: err.message },
+    }
+    if out.len() > a.options.max_message_bytes {
+        fail EncodeError { message: "outbound response exceeds max_message_bytes" }
+    }
+    let _ = a.pending_calls.remove(call)
+    a.outbound.push(Outbound { kind: .Response, bytes: move out })
+    .Queued
+}
+
+priv fn agent_queue_result_raw(mut a: Agent, id: jsonrpc.Id, raw_json: str) fails { EncodeError } {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_result_raw_into(id, raw_json, mut out) catch {
+        err => fail EncodeError { message: err.message },
+    }
+    if out.len() > a.options.max_message_bytes {
+        fail EncodeError { message: "outbound response exceeds max_message_bytes" }
+    }
+    a.outbound.push(Outbound { kind: .Response, bytes: move out })
+}
+
+priv fn agent_queue_error(mut a: Agent, id: jsonrpc.Id, err: jsonrpc.RpcError) {
+    let safe_err = (try compact_rpc_error(err)).ok() ?? jsonrpc.RpcError {
+        code: err.code,
+        message: err.message.clone(),
+        data: .None,
+    }
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, safe_err, mut out)
+    if out.len() <= a.options.max_message_bytes {
+        a.outbound.push(Outbound { kind: .Response, bytes: move out })
+        return
+    }
+    let compact_out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, jsonrpc.RpcError { code: err.code, message: "", data: .None }, mut compact_out)
+    if compact_out.len() <= a.options.max_message_bytes {
+        a.outbound.push(Outbound { kind: .Response, bytes: move compact_out })
+    }
+}

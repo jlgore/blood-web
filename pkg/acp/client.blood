@@ -1,0 +1,721 @@
+/// Pure, sans-I/O bidirectional ACP v1 client state machine layered on `pkg/jsonrpc`.
+namespace acp
+
+/// Handle identifying one outgoing client -> agent JSON-RPC request.
+@derive(Copy, Eq, Hash, Show)
+pub struct RequestId {
+    priv raw: i64
+}
+
+/// Returns the underlying integer wire ID for `id`.
+pub fn RequestId.raw(id: RequestId) -> i64 { id.raw }
+
+/// Reconstructs a `RequestId` from its numeric wire ID.
+pub fn RequestId.from_raw(raw: i64) -> RequestId { RequestId { raw } }
+
+/// Generation-scoped handle identifying one pending inbound `session/request_permission` request.
+///
+/// Pairing `generation` with `seq` ensures a delayed browser click from a prior connection cannot
+/// authorize a new connection's permission request with the same sequence number.
+@derive(Copy, Eq, Hash, Show)
+pub struct PermissionId {
+    priv generation: u64
+    priv seq: u64
+}
+
+/// Constructs a `PermissionId` from its connection `generation` and sequence number `seq`.
+pub fn PermissionId.new(generation: u64, seq: u64) -> PermissionId {
+    PermissionId { generation, seq }
+}
+
+/// Returns the connection generation attached to `id`.
+pub fn PermissionId.generation(id: PermissionId) -> u64 { id.generation }
+
+/// Returns the per-connection sequence number attached to `id`.
+pub fn PermissionId.seq(id: PermissionId) -> u64 { id.seq }
+
+/// Encodes `id` as a compact `"<generation>:<seq>"` token for UI / HTTP transport.
+pub fn PermissionId.encode_token(id: PermissionId) -> str {
+    "${id.generation}:${id.seq}"
+}
+
+/// Parses a `"<generation>:<seq>"` token back into a `PermissionId`.
+pub fn PermissionId.parse_token(token: str) -> Option<PermissionId> {
+    let .Ok(colon) = try std.text.find(token, ":") else { return .None }
+    if colon == 0 || colon + 1 >= token.len() {
+        return .None
+    }
+    let .Ok(gen_str) = try std.text.from_utf8_slice(token[0..colon]) else { return .None }
+    let .Ok(seq_str) = try std.text.from_utf8_slice(token[colon + 1..token.len()]) else { return .None }
+    let gen_opt: Option<u64> = try std.text.parse_u64(gen_str)
+    let seq_opt: Option<u64> = try std.text.parse_u64(seq_str)
+    let .Some(gen) = gen_opt else { return .None }
+    let .Some(seq) = seq_opt else { return .None }
+    .Some(PermissionId { generation: gen, seq })
+}
+
+/// Handle identifying one pending inbound `fs/*`, `terminal/*`, or custom request.
+@derive(Copy, Eq, Hash, Show)
+pub struct InboundId {
+    priv raw: u64
+}
+
+/// Returns the numeric ID for `id`.
+pub fn InboundId.raw(id: InboundId) -> u64 { id.raw }
+
+/// Policy for filtering `session/request_permission` options before surfacing to the caller.
+@derive(Copy, Eq, Show)
+pub enum PermissionFilter {
+    /// Keep all permission options sent by the agent.
+    All
+    /// Keep only `allow_once` and `reject_once` options (matches Spinal Cut's safety policy).
+    OnceOnly
+}
+
+/// Lifecycle phase of an ACP `Client`.
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Uninitialized
+    Initializing
+    Ready
+    Closed
+}
+
+/// Routing class of an outbound JSON-RPC frame produced by `Client` or `Agent`.
+@derive(Copy, Eq, Show)
+pub enum Outbound.Kind {
+    Request
+    Notification
+    Response
+}
+
+/// One complete, compact, newline-free outbound JSON-RPC 2.0 message.
+pub struct Outbound {
+    pub kind: Outbound.Kind
+    pub bytes: std.bytes.Bytes
+    /// Outgoing `RequestId` when `kind is .Request`, enabling clean removal on abort.
+    pub request_id: Option<RequestId> = .None
+}
+
+/// Outcome of replying to a pending `PermissionId` or `InboundId`.
+@derive(Copy, Eq, Show)
+pub enum ReplyStatus {
+    Queued
+    Unknown
+}
+
+/// Configuration for `Client`.
+@derive(Eq, Show)
+pub struct Client.Options {
+    pub client_info: Implementation
+    pub capabilities: ClientCapabilities = ClientCapabilities {}
+    /// Monotonic connection generation embedded into every `PermissionId`.
+    /// When `0` (default), `acp.stdio.Connection.spawn` assigns a unique non-zero generation
+    /// automatically; pure `acp.Client` callers receive generation `1` unless set explicitly.
+    pub generation: u64 = 0
+    pub max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES
+    pub max_pending_requests: u64 = DEFAULT_MAX_PENDING_REQUESTS
+    pub max_pending_permissions: u64 = DEFAULT_MAX_PENDING_PERMISSIONS
+    pub max_pending_inbound: u64 = DEFAULT_MAX_PENDING_INBOUND
+    /// Automatically reply `cancelled` to permissions arriving while idle, cancelling, or for another session.
+    pub auto_cancel_permissions_on_idle: bool = true
+    /// Automatically reply `cancelled` to all permission requests (e.g. isolated proposal turns).
+    pub reject_all_permissions: bool = false
+    /// Filter applied to inbound `session/request_permission` options before surfacing.
+    pub permission_filter: PermissionFilter = .All
+    /// If `false` (default), unknown agent -> client requests receive `-32601 Method not found`.
+    pub allow_custom_requests: bool = false
+}
+
+/// Creates `Client.Options` with `name` and `version` and default protocol limits.
+pub fn Client.Options.new(move name: str, move version: str) -> Client.Options {
+    Client.Options {
+        client_info: Implementation { name, version },
+    }
+}
+
+/// Application-level event yielded by `Client.feed`.
+@derive(Eq, Show)
+pub enum Event {
+    Initialized { request: RequestId, response: InitializeResponse }
+    Authenticated { request: RequestId }
+    SessionCreated { request: RequestId, response: NewSessionResponse }
+    SessionLoaded { request: RequestId, session_id: str, response: LoadSessionResponse }
+    SessionModeSet { request: RequestId, session_id: str, mode_id: str }
+    ConfigOptionSet { request: RequestId, session_id: str, response: SetSessionConfigOptionResponse }
+    PromptFinished { request: RequestId, session_id: str, stop_reason: StopReason }
+    SessionUpdate { session_id: str, update: SessionUpdate }
+    PermissionRequested { id: PermissionId, request: RequestPermissionRequest }
+    PermissionCancelled { id: PermissionId, session_id: str }
+    FsReadRequested { id: InboundId, request: ReadTextFileRequest }
+    FsWriteRequested { id: InboundId, request: WriteTextFileRequest }
+    TerminalCreateRequested { id: InboundId, request: CreateTerminalRequest }
+    TerminalOutputRequested { id: InboundId, request: TerminalRefRequest }
+    TerminalWaitRequested { id: InboundId, request: TerminalRefRequest }
+    TerminalKillRequested { id: InboundId, request: TerminalRefRequest }
+    TerminalReleaseRequested { id: InboundId, request: TerminalRefRequest }
+    InboundRequestCancelled { id: InboundId }
+    CustomResponse { request: RequestId, raw_result: str }
+    CustomNotification { method: str, params_raw: Option<str> }
+    CustomRequest { id: InboundId, method: str, params_raw: Option<str> }
+    RequestFailed { request: RequestId, error: jsonrpc.RpcError }
+    ResponseDecodeError { request: RequestId, message: str }
+    ProtocolError { message: str }
+}
+
+priv enum PendingKind {
+    Initialize
+    Authenticate
+    SessionNew
+    SessionLoad { session_id: str }
+    SessionSetMode { session_id: str, mode_id: str }
+    SessionSetConfigOption { session_id: str }
+    SessionPrompt { session_id: str }
+    Custom
+}
+
+priv struct ActivePrompt {
+    priv request: RequestId
+    priv session_id: str
+    priv cancelling: bool = false
+}
+
+priv struct PendingPermission {
+    priv rpc_id: jsonrpc.Id
+    priv session_id: str
+    priv allowed_option_ids: Vec<str>
+}
+
+/// Pure, sans-I/O bidirectional ACP v1 client state machine.
+pub struct Client {
+    priv options: Client.Options
+    priv phase: Phase
+    priv next_req_id: i64
+    priv next_perm_seq: u64
+    priv next_inbound_id: u64
+    priv agent_info: Option<Implementation>
+    priv agent_capabilities: AgentCapabilities
+    priv auth_methods: Vec<AuthMethod>
+    priv active_session: Option<str>
+    priv active_prompt: Option<ActivePrompt>
+    priv pending_requests: Map<RequestId, PendingKind>
+    priv pending_permissions: Map<PermissionId, PendingPermission>
+    priv pending_inbound: Map<InboundId, jsonrpc.Id>
+    priv outbound: Vec<Outbound>
+}
+
+/// Validates `options` and constructs a new `Client` in `Phase.Uninitialized`.
+pub fn Client.new(move options: Client.Options) -> Client fails { InvalidConfig } {
+    if options.client_info.name.is_empty() {
+        fail InvalidConfig { message: "client_info.name must not be empty" }
+    }
+    if options.max_message_bytes == 0 || options.max_message_bytes > jsonrpc.MAX_SAFE_PAYLOAD_BYTES {
+        fail InvalidConfig { message: "invalid max_message_bytes" }
+    }
+    if options.max_pending_requests == 0 || options.max_pending_permissions == 0 || options.max_pending_inbound == 0 {
+        fail InvalidConfig { message: "pending limits must be greater than 0" }
+    }
+    let opts = options
+    if opts.generation == 0 {
+        opts.generation = 1
+    }
+    Client {
+        options: opts,
+        phase: .Uninitialized,
+        next_req_id: 1i64,
+        next_perm_seq: 1u64,
+        next_inbound_id: 1u64,
+        agent_info: .None,
+        agent_capabilities: AgentCapabilities {},
+        auth_methods: [],
+        active_session: .None,
+        active_prompt: .None,
+        pending_requests: Map.new<RequestId, PendingKind>(),
+        pending_permissions: Map.new<PermissionId, PendingPermission>(),
+        pending_inbound: Map.new<InboundId, jsonrpc.Id>(),
+        outbound: [],
+    }
+}
+
+pub fn Client.phase(c: Client) -> Phase { c.phase }
+pub fn Client.generation(c: Client) -> u64 { c.options.generation }
+pub fn Client.max_message_bytes(c: Client) -> u64 { c.options.max_message_bytes }
+pub fn Client.is_ready(c: Client) -> bool { c.phase is .Ready }
+pub fn Client.is_busy(c: Client) -> bool { c.active_prompt is .Some(_) }
+pub fn Client.is_cancelling(c: Client) -> bool {
+    if c.active_prompt is .Some(ap) { ap.cancelling } else { false }
+}
+pub fn Client.has_outbound(c: Client) -> bool { !c.outbound.is_empty() }
+/// Reports whether an unsent outbound frame for `request` is still queued in `c`.
+pub fn Client.has_unsent_request(c: Client, request: RequestId) -> bool {
+    for frame in c.outbound {
+        if frame.request_id == .Some(request) {
+            return true
+        }
+    }
+    false
+}
+pub fn Client.pending_request_count(c: Client) -> u64 { c.pending_requests.len() }
+pub fn Client.pending_permission_count(c: Client) -> u64 { c.pending_permissions.len() }
+pub fn Client.pending_inbound_count(c: Client) -> u64 { c.pending_inbound.len() }
+pub fn Client.agent_capabilities(c: Client) -> AgentCapabilities { c.agent_capabilities }
+pub fn Client.supports_images(c: Client) -> bool { c.agent_capabilities.prompt.image }
+pub fn Client.supports_audio(c: Client) -> bool { c.agent_capabilities.prompt.audio }
+pub fn Client.supports_embedded_context(c: Client) -> bool { c.agent_capabilities.prompt.embedded_context }
+pub fn Client.supports_load_session(c: Client) -> bool { c.agent_capabilities.load_session }
+
+/// Returns the negotiated agent display name, or `fallback` when `agentInfo` was omitted.
+pub fn Client.agent_display_name(c: Client, fallback: str) -> str {
+    if c.agent_info is .Some(info) {
+        let label = info.display_name()
+        if !label.is_empty() {
+            return label
+        }
+    }
+    fallback.clone()
+}
+
+/// Returns the most recently created or loaded session ID.
+pub fn Client.active_session_id(c: Client) -> Option<str> {
+    match c.active_session {
+        .Some(id) => .Some(id.clone()),
+        .None => .None,
+    }
+}
+
+/// Returns the session ID of the currently executing prompt turn, if any.
+pub fn Client.active_prompt_session_id(c: Client) -> Option<str> {
+    match c.active_prompt {
+        .Some(ap) => .Some(ap.session_id.clone()),
+        .None => .None,
+    }
+}
+
+/// Returns the `RequestId` of the currently executing prompt turn, if any.
+pub fn Client.active_prompt_request_id(c: Client) -> Option<RequestId> {
+    match c.active_prompt {
+        .Some(ap) => .Some(ap.request),
+        .None => .None,
+    }
+}
+
+/// Returns the IDs of all currently pending permission requests.
+pub fn Client.pending_permission_ids(c: Client) -> Vec<PermissionId> {
+    let out: Vec<PermissionId> = []
+    for id in c.pending_permissions.keys_view() {
+        out.push(id)
+    }
+    out
+}
+
+/// Drains and returns all queued outbound JSON-RPC frames in FIFO order.
+pub fn Client.take_outbound(mut c: Client) -> Vec<Outbound> {
+    std.mem.replace<Vec<Outbound>>(mut c.outbound, [])
+}
+
+/// Queues an `initialize` request for ACP v1.
+pub fn Client.send_initialize(mut c: Client) -> RequestId fails { InvalidState, TooManyPending, EncodeError } {
+    if !(c.phase is .Uninitialized) {
+        fail InvalidState { message: "initialize may only be sent once when Uninitialized" }
+    }
+    let req = InitializeRequest {
+        protocol_version: PROTOCOL_VERSION,
+        client_capabilities: c.options.capabilities,
+        client_info: .Some(c.options.client_info.clone()),
+    }
+    let id = enqueue_request(mut c, METHOD_INITIALIZE, .Some(encode_initialize_request(req)), .Initialize)?
+    c.phase = .Initializing
+    id
+}
+
+/// Queues an `authenticate` request for `method_id`.
+pub fn Client.send_authenticate(
+    mut c: Client,
+    move method_id: str,
+) -> RequestId fails { InvalidState, TooManyPending, EncodeError } {
+    ensure_ready(c)?
+    let params = encode_authenticate_request(AuthenticateRequest { method_id })
+    enqueue_request(mut c, METHOD_AUTHENTICATE, .Some(params), .Authenticate)?
+}
+
+/// Queues a `session/new` request.
+pub fn Client.send_session_new(
+    mut c: Client,
+    req: NewSessionRequest,
+) -> RequestId fails { InvalidConfig, InvalidState, TooManyPending, EncodeError } {
+    ensure_ready(c)?
+    if req.cwd.is_empty() {
+        fail InvalidConfig { message: "session/new requires a non-empty cwd" }
+    }
+    enqueue_request(mut c, METHOD_SESSION_NEW, .Some(encode_new_session_request(req)), .SessionNew)?
+}
+
+/// Queues a `session/load` request.
+pub fn Client.send_session_load(
+    mut c: Client,
+    req: LoadSessionRequest,
+) -> RequestId fails { InvalidState, UnsupportedCapability, TooManyPending, EncodeError } {
+    ensure_ready(c)?
+    if !c.agent_capabilities.load_session {
+        fail UnsupportedCapability { message: "agent does not advertise loadSession" }
+    }
+    let sid = req.session_id.clone()
+    enqueue_request(mut c, METHOD_SESSION_LOAD, .Some(encode_load_session_request(req)), .SessionLoad { session_id: sid })?
+}
+
+/// Queues a `session/set_mode` request.
+pub fn Client.send_session_set_mode(
+    mut c: Client,
+    move session_id: str,
+    move mode_id: str,
+) -> RequestId fails { InvalidState, TooManyPending, EncodeError } {
+    ensure_ready(c)?
+    let params = encode_set_session_mode_request(SetSessionModeRequest {
+        session_id: session_id.clone(),
+        mode_id: mode_id.clone(),
+    })
+    enqueue_request(mut c, METHOD_SESSION_SET_MODE, .Some(params), .SessionSetMode { session_id, mode_id })?
+}
+
+/// Queues a `session/set_config_option` request (select string or boolean).
+pub fn Client.send_session_set_config_option(
+    mut c: Client,
+    move session_id: str,
+    move config_id: str,
+    move value: ConfigOptionValue,
+) -> RequestId fails { InvalidState, TooManyPending, EncodeError } {
+    ensure_ready(c)?
+    let params = encode_set_session_config_option_request(SetSessionConfigOptionRequest {
+        session_id: session_id.clone(),
+        config_id,
+        value,
+    })
+    enqueue_request(mut c, METHOD_SESSION_SET_CONFIG_OPTION, .Some(params), .SessionSetConfigOption { session_id })?
+}
+
+/// Queues a `session/prompt` request after checking negotiated prompt capabilities.
+pub fn Client.send_prompt(
+    mut c: Client,
+    move session_id: str,
+    prompt: Vec<ContentBlock>,
+) -> RequestId fails { InvalidState, UnsupportedCapability, TooManyPending, EncodeError } {
+    ensure_ready(c)?
+    if c.active_prompt is .Some(_) {
+        fail InvalidState { message: "a prompt turn is already in flight" }
+    }
+    if prompt_has_images(prompt) && !c.agent_capabilities.prompt.image {
+        fail UnsupportedCapability { message: "agent does not support image prompts" }
+    }
+    if prompt_has_audio(prompt) && !c.agent_capabilities.prompt.audio {
+        fail UnsupportedCapability { message: "agent does not support audio prompts" }
+    }
+    if prompt_has_embedded_resources(prompt) && !c.agent_capabilities.prompt.embedded_context {
+        fail UnsupportedCapability { message: "agent does not support embedded resource prompts" }
+    }
+    let sid = session_id.clone()
+    let params = encode_prompt_request(PromptRequest { session_id, prompt: prompt.clone() })
+    let id = enqueue_request(mut c, METHOD_SESSION_PROMPT, .Some(params), .SessionPrompt { session_id: sid.clone() })?
+    c.active_prompt = .Some(ActivePrompt { request: id, session_id: sid, cancelling: false })
+    id
+}
+
+/// Queues a `session/cancel` notification, cancels pending permissions for `session_id`,
+/// and marks the active prompt for `session_id` as cancelling so late permissions auto-cancel.
+pub fn Client.send_cancel(mut c: Client, session_id: str) fails { InvalidState, EncodeError } {
+    ensure_ready(c)?
+    if c.active_prompt is .Some(ap) && ap.session_id == session_id {
+        c.active_prompt = .Some(ActivePrompt {
+            request: ap.request,
+            session_id: ap.session_id.clone(),
+            cancelling: true,
+        })
+    }
+    let _ = cancel_permissions_for_session(mut c, session_id)
+    enqueue_notification(mut c, METHOD_SESSION_CANCEL, .Some(encode_cancel_notification(session_id)))?
+}
+
+/// Queues a protocol-level `$/cancel_request` notification for `request`.
+pub fn Client.send_cancel_request(mut c: Client, request: RequestId) fails { InvalidState, EncodeError } {
+    if c.phase is .Closed {
+        fail InvalidState { message: "client is closed" }
+    }
+    let params = encode_cancel_request_notification(jsonrpc.Id.int(request.raw))
+    enqueue_notification(mut c, METHOD_CANCEL_REQUEST, .Some(params))?
+}
+
+/// Retires an in-flight outbound request locally (e.g. after timeout or callback abort),
+/// removing any unsent outbound frame for `request`, resetting `Phase.Initializing` if it was
+/// `initialize`, or clearing `active_prompt` and cancelling session permissions if it was the
+/// active prompt.
+pub fn Client.abort_request(mut c: Client, request: RequestId) {
+    if c.pending_requests.remove(request) is .Some(kind) {
+        if kind is .Initialize && c.phase is .Initializing {
+            c.phase = .Uninitialized
+        }
+    }
+    if c.active_prompt is .Some(ap) && ap.request == request {
+        let sid = ap.session_id.clone()
+        c.active_prompt = .None
+        let _ = cancel_permissions_for_session(mut c, sid)
+    }
+    let kept: Vec<Outbound> = []
+    let old = std.mem.replace<Vec<Outbound>>(mut c.outbound, [])
+    for frame in move old {
+        if frame.request_id != .Some(request) {
+            kept.push(move frame)
+        }
+    }
+    c.outbound = move kept
+}
+
+/// Queues an extension or custom JSON-RPC request (validates and compacts `params_json`).
+pub fn Client.send_custom_request(
+    mut c: Client,
+    method: str,
+    params_json: Option<str>,
+) -> RequestId fails { InvalidState, TooManyPending, EncodeError } {
+    ensure_ready(c)?
+    let compact: Option<str> = match params_json {
+        .Some(raw) => .Some(compact_json(raw)?),
+        .None => .None,
+    }
+    enqueue_request(mut c, method, compact, .Custom)?
+}
+
+/// Queues an extension or custom JSON-RPC notification (validates and compacts `params_json`).
+pub fn Client.send_custom_notification(
+    mut c: Client,
+    method: str,
+    params_json: Option<str>,
+) fails { InvalidState, EncodeError } {
+    ensure_ready(c)?
+    let compact: Option<str> = match params_json {
+        .Some(raw) => .Some(compact_json(raw)?),
+        .None => .None,
+    }
+    enqueue_notification(mut c, method, compact)?
+}
+
+/// Replies to a pending `session/request_permission` request.
+///
+/// Rejects stale generations (`id.generation != c.options.generation`) with `ReplyStatus.Unknown`.
+/// If `option_id` is not in the offered options, falls back to `cancelled`.
+pub fn Client.reply_permission(
+    mut c: Client,
+    id: PermissionId,
+    outcome: PermissionOutcome,
+) -> ReplyStatus {
+    if id.generation != c.options.generation {
+        return .Unknown
+    }
+    let .Some(pending) = c.pending_permissions.remove(id) else {
+        return .Unknown
+    }
+    let final_outcome: PermissionOutcome = match outcome {
+        .Cancelled => .Cancelled,
+        .Selected { option_id } => {
+            if has_str(pending.allowed_option_ids, option_id) {
+                .Selected { option_id: option_id.clone() }
+            } else {
+                .Cancelled
+            }
+        }
+    }
+    queue_permission_response(mut c, pending.rpc_id, final_outcome)
+    .Queued
+}
+
+/// Selects `option_id` for pending permission `id` (or cancels if `option_id` is `.None` / invalid).
+pub fn Client.select_permission(
+    mut c: Client,
+    id: PermissionId,
+    option_id: Option<str>,
+) -> ReplyStatus {
+    match option_id {
+        .Some(oid) => c.reply_permission(id, .Selected { option_id: oid.clone() }),
+        .None => c.reply_permission(id, .Cancelled),
+    }
+}
+
+/// Replies `cancelled` to pending permission `id`.
+pub fn Client.cancel_permission(mut c: Client, id: PermissionId) -> ReplyStatus {
+    c.reply_permission(id, .Cancelled)
+}
+
+/// Replies `cancelled` to every currently pending permission request and returns how many were cancelled.
+pub fn Client.cancel_all_permissions(mut c: Client) -> u64 {
+    let old = std.mem.replace<Map<PermissionId, PendingPermission>>(
+        mut c.pending_permissions,
+        Map.new<PermissionId, PendingPermission>(),
+    )
+    let count = old.len()
+    for p in old.values_view() {
+        queue_permission_response(mut c, p.rpc_id, .Cancelled)
+    }
+    count
+}
+
+/// Replies to a pending `fs/read_text_file` request.
+pub fn Client.reply_fs_read(mut c: Client, id: InboundId, content: str) -> ReplyStatus fails { EncodeError } {
+    reply_inbound_json(mut c, id, encode_read_text_file_response(ReadTextFileResponse { content: content.clone() }))?
+}
+
+/// Replies `{}` to a pending `fs/write_text_file` request.
+pub fn Client.reply_fs_write(mut c: Client, id: InboundId) -> ReplyStatus fails { EncodeError } {
+    reply_inbound_json(mut c, id, "{}")?
+}
+
+/// Replies to a pending `terminal/create` request.
+pub fn Client.reply_terminal_create(mut c: Client, id: InboundId, move terminal_id: str) -> ReplyStatus fails { EncodeError } {
+    reply_inbound_json(mut c, id, encode_create_terminal_response(CreateTerminalResponse { terminal_id }))?
+}
+
+/// Replies to a pending `terminal/output` request.
+pub fn Client.reply_terminal_output(mut c: Client, id: InboundId, res: TerminalOutputResponse) -> ReplyStatus fails { EncodeError } {
+    reply_inbound_json(mut c, id, encode_terminal_output_response(res))?
+}
+
+/// Replies to a pending `terminal/wait_for_exit` request.
+pub fn Client.reply_terminal_wait(mut c: Client, id: InboundId, status: TerminalExitStatus) -> ReplyStatus fails { EncodeError } {
+    reply_inbound_json(mut c, id, encode_terminal_exit_response(status))?
+}
+
+/// Replies `{}` to a pending `terminal/kill` or `terminal/release` request.
+pub fn Client.reply_empty(mut c: Client, id: InboundId) -> ReplyStatus fails { EncodeError } {
+    reply_inbound_json(mut c, id, "{}")?
+}
+
+/// Validates, compacts, and queues raw JSON as the response to pending inbound request `id`.
+///
+/// Validates before consuming `id`, so an encoding/size error leaves `id` pending for retry.
+pub fn Client.reply_raw(mut c: Client, id: InboundId, raw_result: str) -> ReplyStatus fails { EncodeError } {
+    let compact = compact_json(raw_result)?
+    reply_inbound_json(mut c, id, compact)?
+}
+
+/// Replies with a JSON-RPC error to a pending inbound request.
+///
+/// Compacts `err.data` and checks `max_message_bytes` before consuming `id`.
+pub fn Client.reply_error(mut c: Client, id: InboundId, err: jsonrpc.RpcError) -> ReplyStatus fails { EncodeError } {
+    let .Some(rpc_id) = c.pending_inbound.get_view(id) else { return .Unknown }
+    let sanitized = compact_rpc_error(err)?
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(rpc_id, sanitized, mut out)
+    if out.len() > c.options.max_message_bytes {
+        fail EncodeError { message: "outbound error response exceeds max_message_bytes" }
+    }
+    let _ = c.pending_inbound.remove(id)
+    c.outbound.push(Outbound { kind: .Response, bytes: move out })
+    .Queued
+}
+
+/// Cancels all pending permissions and transitions the client to `Phase.Closed`.
+pub fn Client.close(mut c: Client) {
+    let _ = c.cancel_all_permissions()
+    c.active_prompt = .None
+    c.active_session = .None
+    c.pending_requests.clear()
+    c.pending_inbound.clear()
+    c.phase = .Closed
+}
+
+priv fn ensure_ready(c: Client) fails { InvalidState } {
+    if !(c.phase is .Ready) {
+        fail InvalidState { message: "client is not initialized" }
+    }
+}
+
+priv fn enqueue_request(
+    mut c: Client,
+    method: str,
+    params: Option<str>,
+    move kind: PendingKind,
+) -> RequestId fails { TooManyPending, EncodeError } {
+    if c.pending_requests.len() >= c.options.max_pending_requests {
+        fail TooManyPending { message: "max_pending_requests limit reached" }
+    }
+    let raw_id = c.next_req_id
+    c.next_req_id += 1i64
+    let req_id = RequestId { raw: raw_id }
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_request_raw_into(jsonrpc.Id.int(raw_id), method, params, mut out) catch {
+        err => fail EncodeError { message: err.message },
+    }
+    if out.len() > c.options.max_message_bytes {
+        fail EncodeError { message: "outbound request exceeds max_message_bytes" }
+    }
+    c.pending_requests.insert(req_id, move kind)
+    c.outbound.push(Outbound { kind: .Request, bytes: move out, request_id: .Some(req_id) })
+    req_id
+}
+
+priv fn enqueue_notification(mut c: Client, method: str, params: Option<str>) fails { EncodeError } {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_notification_raw_into(method, params, mut out) catch {
+        err => fail EncodeError { message: err.message },
+    }
+    if out.len() > c.options.max_message_bytes {
+        fail EncodeError { message: "outbound notification exceeds max_message_bytes" }
+    }
+    c.outbound.push(Outbound { kind: .Notification, bytes: move out })
+}
+
+priv fn reply_inbound_json(mut c: Client, id: InboundId, compact_json_body: str) -> ReplyStatus fails { EncodeError } {
+    let .Some(rpc_id) = c.pending_inbound.get_view(id) else { return .Unknown }
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_result_raw_into(rpc_id, compact_json_body, mut out) catch {
+        err => fail EncodeError { message: err.message },
+    }
+    if out.len() > c.options.max_message_bytes {
+        fail EncodeError { message: "outbound response exceeds max_message_bytes" }
+    }
+    let _ = c.pending_inbound.remove(id)
+    c.outbound.push(Outbound { kind: .Response, bytes: move out })
+    .Queued
+}
+
+priv fn queue_result_raw(mut c: Client, id: jsonrpc.Id, raw_json: str) fails { EncodeError } {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_result_raw_into(id, raw_json, mut out) catch {
+        err => fail EncodeError { message: err.message },
+    }
+    if out.len() > c.options.max_message_bytes {
+        fail EncodeError { message: "outbound response exceeds max_message_bytes" }
+    }
+    c.outbound.push(Outbound { kind: .Response, bytes: move out })
+}
+
+priv fn compact_rpc_error(err: jsonrpc.RpcError) -> jsonrpc.RpcError fails { EncodeError } {
+    let data: Option<str> = match err.data {
+        .Some(raw) => .Some(compact_json(raw)?),
+        .None => .None,
+    }
+    jsonrpc.RpcError { code: err.code, message: err.message.clone(), data }
+}
+
+priv fn queue_error(mut c: Client, id: jsonrpc.Id, err: jsonrpc.RpcError) {
+    let safe_err = (try compact_rpc_error(err)).ok() ?? jsonrpc.RpcError {
+        code: err.code,
+        message: err.message.clone(),
+        data: .None,
+    }
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, safe_err, mut out)
+    if out.len() <= c.options.max_message_bytes {
+        c.outbound.push(Outbound { kind: .Response, bytes: move out })
+        return
+    }
+    // Fall back to the shortest valid JSON-RPC error object so tight limits still deliver a reply.
+    let compact_out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, jsonrpc.RpcError { code: err.code, message: "", data: .None }, mut compact_out)
+    if compact_out.len() <= c.options.max_message_bytes {
+        c.outbound.push(Outbound { kind: .Response, bytes: move compact_out })
+    }
+}
+
+priv fn queue_permission_response(mut c: Client, rpc_id: jsonrpc.Id, outcome: PermissionOutcome) {
+    let raw = encode_request_permission_response(RequestPermissionResponse { outcome: outcome.clone() })
+    if (try queue_result_raw(mut c, rpc_id, raw)) is .Err(_) {
+        ()
+    }
+}

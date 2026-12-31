@@ -1,0 +1,326 @@
+/// Pure unit, schema-conformance, and Client <-> Agent regression tests for `pkg/acp`.
+namespace acp
+
+priv fn pump_client_to_agent(mut c: Client, mut a: Agent) -> Vec<Agent.Event> {
+    let events: Vec<Agent.Event> = []
+    for frame in move c.take_outbound() {
+        assert !has_embedded_newline(frame.bytes.view_of())
+        if a.feed(frame.bytes.view_of()) is .Some(ev) {
+            events.push(move ev)
+        }
+    }
+    events
+}
+
+priv fn pump_agent_to_client(mut a: Agent, mut c: Client) -> Vec<Event> {
+    let events: Vec<Event> = []
+    for frame in move a.take_outbound() {
+        assert !has_embedded_newline(frame.bytes.view_of())
+        if c.feed(frame.bytes.view_of()) is .Some(ev) {
+            events.push(move ev)
+        }
+    }
+    events
+}
+
+test "LineFramer splits chunks, strips CRLF, skips blanks, and resyncs after overlong lines" {
+    let f = LineFramer.new(10)?
+    let out = std.bytes.Bytes.new()
+
+    assert f.feed("  \r\n{\"a\":1}\r\n", mut out) is .Line { consumed: 13 }
+    assert out.view_of().eq("{\"a\":1}")
+
+    assert f.feed("0123456789\r", mut out) is .NeedMore
+    assert f.feed("\nnext", mut out) is .Line { consumed: 1 }
+    assert out.view_of().eq("0123456789")
+
+    let f2 = LineFramer.new(5)?
+    assert f2.feed("123456", mut out) is .NeedMore
+    assert f2.feed("789\nok\n", mut out) is .TooLong { consumed: 4 }
+    assert f2.feed("ok\n", mut out) is .Line { consumed: 3 }
+    assert out.view_of().eq("ok")
+
+    assert f2.feed("last", mut out) is .NeedMore
+    assert f2.finish_into(mut out) is .Line
+    assert out.view_of().eq("last")
+    assert f2.finish_into(mut out) is .Empty
+}
+
+test "ACP v1 codec enforces required SDK fields, boolean config options, and UTF-8 truncation" {
+    // Valid round-trips including MCP servers, content blocks, permissions, and boolean config option.
+    let req = NewSessionRequest {
+        cwd: "/tmp/studio",
+        mcp_servers: [
+            McpServer.stdio("spinal-cut", "/usr/bin/spinal-cut", ["--mcp-stdio"], [
+                EnvVariable { name: "SPINAL_MODE", value: "studio" },
+            ]),
+            McpServer.http("remote", "https://example.test/mcp", [
+                HttpHeader { name: "Authorization", value: "Bearer tok" },
+            ]),
+            McpServer.sse("legacy", "https://example.test/sse", []),
+        ],
+        additional_directories: ["/tmp/media"],
+    }
+    let encoded = encode_new_session_request(req)
+    assert decode_new_session_request(encoded)? == req
+
+    let bool_cfg = SetSessionConfigOptionRequest {
+        session_id: "s1",
+        config_id: "auto_apply",
+        value: .Bool { value: true },
+    }
+    let bool_json = encode_set_session_config_option_request(bool_cfg)
+    assert bool_json.contains("\"type\":\"boolean\"") && bool_json.contains("\"value\":true")
+    assert decode_set_session_config_option_request(bool_json)? == bool_cfg
+
+    let sel_cfg = SetSessionConfigOptionRequest {
+        session_id: "s1",
+        config_id: "model",
+        value: .Select { value: "fast" },
+    }
+    assert decode_set_session_config_option_request(encode_set_session_config_option_request(sel_cfg))? == sel_cfg
+
+    let cfg_res = encode_set_session_config_option_response(SetSessionConfigOptionResponse {
+        config_options_raw: "[{\"id\":\"auto_apply\",\"name\":\"Auto\",\"type\":\"boolean\",\"currentValue\":true}]",
+    })?
+    assert decode_set_session_config_option_response(cfg_res)?.config_options_raw.starts_with("[")
+
+    // ClientCapabilities.config_options_boolean encodes/decodes session.configOptions.boolean.
+    let init_caps = encode_initialize_request(InitializeRequest {
+        client_capabilities: ClientCapabilities { config_options_boolean: true },
+        client_info: .Some(Implementation { name: "Spinal Cut", version: "1.0" }),
+    })
+    assert init_caps.contains("\"configOptions\":{\"boolean\":true}")
+    assert decode_initialize_request(init_caps)?.client_capabilities.config_options_boolean
+
+    // Missing SDK-required fields must fail decoding.
+    assert (try decode_initialize_response("{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"A\"}}")) is .Err(_)
+    assert (try decode_new_session_request("{\"cwd\":\"/tmp\"}")) is .Err(_)
+    assert (try decode_new_session_request("{\"cwd\":\"/tmp\",\"mcpServers\":[{\"name\":\"x\",\"command\":\"y\"}]}")) is .Err(_)
+    assert (try decode_new_session_request("{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"http\",\"name\":\"x\",\"url\":\"https://a\"}]}")) is .Err(_)
+    assert (try decode_new_session_response("{\"sessionId\":\"s1\",\"modes\":{\"currentModeId\":\"a\"}}")) is .Err(_)
+    assert (try decode_session_notification("{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\"}}")) is .Err(_)
+    assert (try decode_session_notification("{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"plan\"}}")) is .Err(_)
+
+    // UTF-8 boundary-safe prefix and suffix truncation (multi-byte emoji = 4 bytes).
+    let s = "a🚀b"
+    assert truncate_utf8_prefix(s, 3) == "a"
+    assert truncate_utf8_prefix(s, 5) == "a🚀"
+    assert truncate_utf8_suffix(s, 3) == "b"
+    assert truncate_utf8_suffix(s, 5) == "🚀b"
+
+    // compact_json removes pretty-printed newlines while preserving string contents.
+    let compacted = compact_json("{\n  \"a\": \"line\\nkeep\",\n  \"b\": 1\n}")?
+    assert compacted == "{\"a\":\"line\\nkeep\",\"b\":1}"
+    assert !has_embedded_newline(compacted)
+}
+
+test "Client <-> Agent multi-session isolation, cancelling turn, $/cancel_request, and generation-scoped permissions" {
+    let c_opts = Client.Options.new("Spinal Cut", "1.0")
+    c_opts.generation = 42
+    c_opts.permission_filter = .OnceOnly
+    let client = Client.new(move c_opts)?
+
+    let a_opts = Agent.Options.new("fixture-agent", "1.0")
+    a_opts.agent_info.title = .Some("Fixture")
+    a_opts.capabilities = AgentCapabilities { load_session: true, prompt: PromptCapabilities { image: true } }
+    let agent = Agent.new(move a_opts)?
+
+    // Initialize.
+    let _ = client.send_initialize()?
+    let _ = pump_client_to_agent(mut client, mut agent)
+    let _ = pump_agent_to_client(mut agent, mut client)
+    assert client.is_ready()
+
+    // Create session A, then session B (active_session is now B).
+    let _ = client.send_session_new(NewSessionRequest { cwd: "/tmp/a", mcp_servers: [] })?
+    let a1 = pump_client_to_agent(mut client, mut agent)
+    let .NewSession { call: ca, .. } = a1.remove(0)? else { assert false; return }
+    assert agent.reply_new_session(ca, NewSessionResponse { session_id: "A" })? is .Queued
+    let _ = pump_agent_to_client(mut agent, mut client)
+
+    let _ = client.send_session_new(NewSessionRequest { cwd: "/tmp/b", mcp_servers: [] })?
+    let a2 = pump_client_to_agent(mut client, mut agent)
+    let .NewSession { call: cb, .. } = a2.remove(0)? else { assert false; return }
+    assert agent.reply_new_session(cb, NewSessionResponse { session_id: "B" })? is .Queued
+    let _ = pump_agent_to_client(mut agent, mut client)
+    assert client.active_session_id() == .Some("B")
+
+    // Prompt session A (NOT active_session B!).
+    let _ = client.send_prompt("A", [ContentBlock.text("run on A")])?
+    assert client.active_prompt_session_id() == .Some("A")
+    let a3 = pump_client_to_agent(mut client, mut agent)
+    let .Prompt { call: p_call, .. } = a3.remove(0)? else { assert false; return }
+
+    // Permission for B must be auto-cancelled; permission for A must surface.
+    let _ = agent.request_permission(RequestPermissionRequest {
+        session_id: "B",
+        tool_call: ToolCallUpdate { tool_call_id: "tb" },
+        options: [PermissionOption { option_id: "ok", name: "Allow", kind: .AllowOnce }],
+    })?
+    let _ = agent.request_permission(RequestPermissionRequest {
+        session_id: "A",
+        tool_call: ToolCallUpdate { tool_call_id: "ta", title: .Some("Allow A") },
+        options: [
+            PermissionOption { option_id: "ok", name: "Allow", kind: .AllowOnce },
+            PermissionOption { option_id: "always", name: "Always", kind: .AllowAlways },
+        ],
+    })?
+    let c3 = pump_agent_to_client(mut agent, mut client)
+    assert c3.len() == 1
+    let .PermissionRequested { id: perm_a, request: perm_req } = c3.remove(0)? else { assert false; return }
+    assert perm_req.session_id == "A"
+    assert perm_req.options.len() == 1 && perm_req.options[0].option_id == "ok"
+    assert perm_a.generation() == 42
+    // Session B's permission was auto-cancelled back to the agent.
+    let b_auto_cancel = pump_client_to_agent(mut client, mut agent)
+    assert b_auto_cancel.len() == 1 && b_auto_cancel[0] is .PermissionAnswered { session_id: "B", outcome: .Cancelled, .. }
+
+    // Stale generation (41) cannot approve generation 42's permission!
+    let stale_id = PermissionId.new(41, perm_a.seq())
+    assert client.select_permission(stale_id, .Some("ok")) is .Unknown
+    assert client.pending_permission_count() == 1
+
+    // Token round-trip preserves generation + seq.
+    let tok = perm_a.encode_token()
+    assert PermissionId.parse_token(tok) == .Some(perm_a)
+
+    // Inbound $/cancel_request withdraws pending permission AND queues exactly one -32800 response.
+    let cancel_ev = client.feed("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}")
+    assert cancel_ev == .Some(.PermissionCancelled { id: perm_a, session_id: "A" })
+    assert client.pending_permission_count() == 0
+    let cancel_out = client.take_outbound()
+    assert cancel_out.len() == 1 && std.text.from_utf8_lossy(cancel_out[0].bytes.view_of()).contains("-32800")
+    // Repeated or unknown $/cancel_request is idempotent and emits no duplicate response.
+    assert client.feed("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}") is .None
+    assert client.feed("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":\"unknown\"}}") is .None
+    assert client.take_outbound().is_empty()
+
+    // Calling send_cancel marks turn as cancelling: late permissions before PromptFinished auto-cancel!
+    client.send_cancel("A")?
+    assert client.is_cancelling()
+    let _ = pump_client_to_agent(mut client, mut agent)
+    let _ = agent.request_permission(RequestPermissionRequest {
+        session_id: "A",
+        tool_call: ToolCallUpdate { tool_call_id: "ta_late" },
+        options: [PermissionOption { option_id: "ok", name: "Allow", kind: .AllowOnce }],
+    })?
+    let c_late = pump_agent_to_client(mut agent, mut client)
+    assert c_late.is_empty()
+    let a_late = pump_client_to_agent(mut client, mut agent)
+    assert a_late.len() == 1 && a_late[0] is .PermissionAnswered { outcome: .Cancelled, .. }
+
+    assert agent.reply_prompt(p_call, .Cancelled)? is .Queued
+    let c_done = pump_agent_to_client(mut agent, mut client)
+    assert c_done.len() == 1 && c_done[0] is .PromptFinished { stop_reason: .Cancelled, .. }
+    assert !client.is_busy() && !client.is_cancelling()
+}
+
+test "Invalid JSON-RPC envelopes, malformed batches, duplicate optionIds, raw reply safety, and agent validation" {
+    let c_opts = Client.Options.new("Test", "1.0")
+    c_opts.allow_custom_requests = true
+    c_opts.permission_filter = .OnceOnly
+    let c = Client.new(move c_opts)?
+    let _ = c.send_initialize()?
+    let _ = c.take_outbound()
+    let _ = c.feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}")
+    let _ = c.send_session_new(NewSessionRequest { cwd: "/tmp", mcp_servers: [] })?
+    let _ = c.take_outbound()
+    let _ = c.feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")
+    let _ = c.send_prompt("s1", [ContentBlock.text("hi")])?
+    let _ = c.take_outbound()
+
+    // Malformed JSON starting with `[` yields -32700 Parse error, NOT -32600.
+    assert c.feed("[") is .Some(.ProtocolError { .. })
+    let r1 = c.take_outbound()
+    assert r1.len() == 1 && std.text.from_utf8_lossy(r1[0].bytes.view_of()).contains("-32700")
+
+    // Valid JSON array batch `[]` yields -32600 Invalid Request.
+    assert c.feed("[]") is .Some(.ProtocolError { .. })
+    let r2 = c.take_outbound()
+    assert r2.len() == 1 && std.text.from_utf8_lossy(r2[0].bytes.view_of()).contains("-32600")
+
+    // Valid scalar JSON `42` yields -32600 Invalid Request.
+    assert c.feed("42") is .Some(.ProtocolError { .. })
+    let r3 = c.take_outbound()
+    assert r3.len() == 1 && std.text.from_utf8_lossy(r3[0].bytes.view_of()).contains("-32600")
+
+    // Duplicate optionId across allow_once and allow_always is rejected fail-closed BEFORE filtering.
+    let dup = c.feed("{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"t1\"},\"options\":[{\"optionId\":\"same\",\"name\":\"Once\",\"kind\":\"allow_once\"},{\"optionId\":\"same\",\"name\":\"Always\",\"kind\":\"allow_always\"}]}}")
+    assert dup is .Some(.ProtocolError { .. })
+    assert c.pending_permission_count() == 0
+    let r4 = c.take_outbound()
+    assert r4.len() == 1 && std.text.from_utf8_lossy(r4[0].bytes.view_of()).contains("\"cancelled\"")
+
+    // reply_raw validates & compacts BEFORE consuming handle (invalid JSON leaves handle pending!).
+    let custom = c.feed("{\"jsonrpc\":\"2.0\",\"id\":\"ext-1\",\"method\":\"x/custom\",\"params\":{}}")
+    let assert .Some(.CustomRequest { id: inb_id, .. }) = custom
+    assert (try c.reply_raw(inb_id, "{not json")) is .Err(_)
+    assert c.pending_inbound_count() == 1
+    assert c.reply_raw(inb_id, "{\n  \"ok\": true\n}")? is .Queued
+    assert c.pending_inbound_count() == 0
+    let r5 = c.take_outbound()
+    assert r5.len() == 1 && !has_embedded_newline(r5[0].bytes.view_of())
+
+    // Agent rejects unoffered optionId in permission response and handles inbound $/cancel_request.
+    let a = Agent.new(Agent.Options.new("A", "1.0"))?
+    let _ = a.feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}")
+    let _ = a.take_outbound()
+    let _ = a.request_permission(RequestPermissionRequest {
+        session_id: "s1",
+        tool_call: ToolCallUpdate { tool_call_id: "t1" },
+        options: [PermissionOption { option_id: "ok", name: "Allow", kind: .AllowOnce }],
+    })?
+    let _ = a.take_outbound()
+    let bad_opt = a.feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"forged\"}}}")
+    assert bad_opt is .Some(.ProtocolError { .. })
+
+    let p_ev = a.feed("{\"jsonrpc\":\"2.0\",\"id\":\"call-9\",\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"x\"}]}}")
+    let assert .Some(.Prompt { call: call_9, .. }) = p_ev
+    let can_ev = a.feed("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":\"call-9\"}}")
+    assert can_ev == .Some(.CallCancelled { call: call_9, request_id: jsonrpc.Id.str("call-9") })
+    let a_cancel_out = a.take_outbound()
+    assert a_cancel_out.len() == 1 && std.text.from_utf8_lossy(a_cancel_out[0].bytes.view_of()).contains("-32800")
+
+    // Agent.reply_error validates/compacts RpcError.data atomically without dropping handle on failure.
+    let p_ev2 = a.feed("{\"jsonrpc\":\"2.0\",\"id\":\"call-10\",\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"y\"}]}}")
+    let assert .Some(.Prompt { call: call_10, .. }) = p_ev2
+    let bad_err = jsonrpc.RpcError { code: -32000i32, message: "bad", data: .Some("{not-json") }
+    assert (try a.reply_error(call_10, bad_err)) is .Err(_)
+    let pretty_err = jsonrpc.RpcError { code: -32000i32, message: "ok", data: .Some("{\n  \"k\": 1\n}") }
+    assert a.reply_error(call_10, pretty_err)? is .Queued
+    let err_out = a.take_outbound()
+    assert err_out.len() == 1 && !has_embedded_newline(err_out[0].bytes.view_of())
+
+    // Client.abort_request on initialize resets phase back to Uninitialized AND drops unsent frame.
+    let c_init = Client.new(Client.Options.new("Init", "1.0"))?
+    let init_id = c_init.send_initialize()?
+    assert c_init.phase() is .Initializing
+    c_init.abort_request(init_id)
+    assert c_init.phase() is .Uninitialized
+    assert c_init.take_outbound().is_empty()
+
+    // Tight max_message_bytes still emits a compact -32800 fallback for long-ID $/cancel_request.
+    let tight_opts = Client.Options.new("Tight", "1.0")
+    tight_opts.max_message_bytes = 256
+    tight_opts.allow_custom_requests = true
+    let c_tight = Client.new(move tight_opts)?
+    let long_id = std.text.repeat("k", 180)
+    let req_line = "{\"jsonrpc\":\"2.0\",\"id\":\"${long_id}\",\"method\":\"x/a\"}"
+    assert c_tight.feed(req_line) is .Some(.CustomRequest { .. })
+    let can_line = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":\"${long_id}\"}}"
+    assert c_tight.feed(can_line) is .Some(.InboundRequestCancelled { .. })
+    let tight_out = c_tight.take_outbound()
+    assert tight_out.len() == 1 && std.text.from_utf8_lossy(tight_out[0].bytes.view_of()).contains("-32800")
+}
+
+test "default_presets and strip_code_fence work as expected" {
+    let presets = default_presets()
+    assert presets.len() == 8
+    assert presets[0].name == "OpenCode" && presets[0].command == "opencode"
+    assert presets[5].name == "Antigravity" && presets[5].command == "agy"
+
+    assert strip_code_fence("```json\n{\"summary\":\"ok\"}\n```") == "{\"summary\":\"ok\"}"
+    assert strip_code_fence("  ```JSON\r\n{\"a\":1}\r\n```  ") == "{\"a\":1}"
+    assert strip_code_fence("{\"plain\":true}") == "{\"plain\":true}"
+}

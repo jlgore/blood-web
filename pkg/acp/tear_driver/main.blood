@@ -1,0 +1,591 @@
+/// NDJSON driver binary for `anomalyco/tear` model-based testing of the real Blood
+/// `acp.Client`, `acp.Agent`, and `web.acp.SessionView` stack (multi-session isolation,
+/// `OnceOnly` filtering, generation tokens, `session/cancel`, `$/cancel_request` `-32800`,
+/// and inbound `fs/read_text_file` + pretty-printed `reply_error`).
+namespace acp.tear_driver
+
+@derive(Copy)
+priv struct LivePerm {
+    id: acp.PermissionId
+    rpc_id: i64
+}
+
+@derive(Copy)
+priv struct LiveInbound {
+    id: acp.InboundId
+    rpc_id: i64
+}
+
+priv struct Harness {
+    client: acp.Client
+    agent: acp.Agent
+    view: web.acp.SessionView
+    generation: u64
+    active_call: Option<acp.AgentCallId>
+    active_session: Option<str>
+    bound_session: str
+    last_seen_perm: Option<acp.PermissionId>
+    prev_gen_perm: Option<acp.PermissionId>
+    inflight_perm_rpc_id: Option<i64>
+    live_perms: Vec<LivePerm>
+    inflight_inbound_rpc_id: Option<i64>
+    live_inbounds: Vec<LiveInbound>
+    next_agent_inbound_rpc_id: i64
+    next_session_num: u64
+    leaked_non_once: bool
+    leaked_wrong_session_perm: bool
+    leaked_foreign_chunk: bool
+    embedded_newline_seen: bool
+    cancel_32800_count: u64
+    inbound_ok_reply_count: u64
+    inbound_err_reply_count: u64
+    agent_cancel_notif_count: u64
+    last_answered_outcome: str
+    plant_stale_gen_bug: bool
+}
+
+priv fn make_harness(generation: u64, plant_stale_gen_bug: bool) -> Harness fails { acp.InvalidConfig, acp.InvalidState, acp.TooManyPending, acp.EncodeError } {
+    let c_opts = acp.Client.Options.new("Spinal Cut", "1.0")
+    c_opts.generation = generation
+    c_opts.permission_filter = .OnceOnly
+    c_opts.capabilities.fs.read_text_file = true
+    let client = acp.Client.new(move c_opts)?
+    let a_opts = acp.Agent.Options.new("TearAgent", "1.0")
+    a_opts.agent_info.title = .Some("TearAgent")
+    a_opts.capabilities = acp.AgentCapabilities {
+        load_session: true,
+        prompt: acp.PromptCapabilities { image: true },
+    }
+    let agent = acp.Agent.new(move a_opts)?
+    let view = web.acp.SessionView {}
+    let h = Harness {
+        client,
+        agent,
+        view,
+        generation,
+        active_call: .None,
+        active_session: .None,
+        bound_session: "s1",
+        last_seen_perm: .None,
+        prev_gen_perm: .None,
+        inflight_perm_rpc_id: .None,
+        live_perms: [],
+        inflight_inbound_rpc_id: .None,
+        live_inbounds: [],
+        next_agent_inbound_rpc_id: 5000i64,
+        next_session_num: 1u64,
+        leaked_non_once: false,
+        leaked_wrong_session_perm: false,
+        leaked_foreign_chunk: false,
+        embedded_newline_seen: false,
+        cancel_32800_count: 0u64,
+        inbound_ok_reply_count: 0u64,
+        inbound_err_reply_count: 0u64,
+        agent_cancel_notif_count: 0u64,
+        last_answered_outcome: "",
+        plant_stale_gen_bug,
+    }
+    let _ = h.client.send_initialize()?
+    pump_all(mut h)
+    let _ = h.client.send_session_new(acp.NewSessionRequest { cwd: "/tmp/tear/s1", mcp_servers: [] })?
+    pump_all(mut h)
+    let _ = h.client.send_session_new(acp.NewSessionRequest { cwd: "/tmp/tear/s2", mcp_servers: [] })?
+    pump_all(mut h)
+    h
+}
+
+priv fn remove_live_perm(mut list: Vec<LivePerm>, target: acp.PermissionId) {
+    let kept: Vec<LivePerm> = []
+    let old = std.mem.replace<Vec<LivePerm>>(mut list, [])
+    for item in move old {
+        if item.id != target {
+            kept.push(item)
+        }
+    }
+    list = move kept
+}
+
+priv fn remove_live_inbound(mut list: Vec<LiveInbound>, target: acp.InboundId) {
+    let kept: Vec<LiveInbound> = []
+    let old = std.mem.replace<Vec<LiveInbound>>(mut list, [])
+    for item in move old {
+        if item.id != target {
+            kept.push(item)
+        }
+    }
+    list = move kept
+}
+
+priv fn view_assistant_bytes(view: web.acp.SessionView) -> u64 {
+    let total = 0u64
+    for entry in view.entries {
+        if entry.role is .Assistant {
+            total += entry.text.len()
+        }
+    }
+    total
+}
+
+priv fn pump_all(mut h: Harness) {
+    for _round in 0..8 {
+        let moved = false
+        for frame in move h.client.take_outbound() {
+            moved = true
+            let bytes = frame.bytes.view_of()
+            if acp.has_embedded_newline(bytes) {
+                h.embedded_newline_seen = true
+            }
+            let text = std.text.from_utf8_lossy(bytes)
+            if text.contains("-32800") && text.contains("\"error\"") {
+                h.cancel_32800_count += 1u64
+            }
+            if text.contains("-32002") && text.contains("\"error\"") {
+                h.inbound_err_reply_count += 1u64
+            }
+            if text.contains("line1\\nline2") && text.contains("\"result\"") {
+                h.inbound_ok_reply_count += 1u64
+            }
+            if h.agent.feed(bytes) is .Some(ev) {
+                on_agent_event(mut h, move ev)
+            }
+        }
+        for frame in move h.agent.take_outbound() {
+            moved = true
+            let bytes = frame.bytes.view_of()
+            if acp.has_embedded_newline(bytes) {
+                h.embedded_newline_seen = true
+            }
+            if h.client.feed(bytes) is .Some(ev) {
+                on_client_event(mut h, move ev)
+            }
+        }
+        if !moved {
+            break
+        }
+    }
+}
+
+priv fn on_agent_event(mut h: Harness, move ev: acp.Agent.Event) {
+    match move ev {
+        .NewSession { call, .. } => {
+            let sid = "s${h.next_session_num}"
+            h.next_session_num += 1u64
+            if (try h.agent.reply_new_session(call, acp.NewSessionResponse { session_id: sid })) is .Err(_) {
+                ()
+            }
+        }
+        .Prompt { call, .. } => {
+            h.active_call = .Some(call)
+        }
+        .Cancel { .. } => {
+            h.agent_cancel_notif_count += 1u64
+        }
+        .PermissionAnswered { outcome, .. } => {
+            h.last_answered_outcome = match outcome {
+                .Cancelled => "cancelled",
+                .Selected { option_id } => "selected:${option_id}",
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn on_client_event(mut h: Harness, move ev: acp.Event) {
+    match ev {
+        .PermissionRequested { id, request } => {
+            h.last_seen_perm = .Some(id)
+            if h.inflight_perm_rpc_id is .Some(rpc_id) {
+                h.live_perms.push(LivePerm { id, rpc_id })
+                h.inflight_perm_rpc_id = .None
+            }
+            if h.active_session is .Some(active_sid) {
+                if request.session_id != active_sid {
+                    h.leaked_wrong_session_perm = true
+                }
+            } else {
+                h.leaked_wrong_session_perm = true
+            }
+            for opt in request.options {
+                if !opt.kind.is_once() {
+                    h.leaked_non_once = true
+                }
+            }
+        }
+        .PermissionCancelled { id, .. } => {
+            remove_live_perm(mut h.live_perms, id)
+        }
+        .FsReadRequested { id, .. } => {
+            if h.inflight_inbound_rpc_id is .Some(rpc_id) {
+                h.live_inbounds.push(LiveInbound { id, rpc_id })
+                h.inflight_inbound_rpc_id = .None
+            }
+        }
+        .InboundRequestCancelled { id } => {
+            remove_live_inbound(mut h.live_inbounds, id)
+        }
+        .PromptFinished { .. } => {
+            h.active_call = .None
+            h.active_session = .None
+            h.live_perms.clear()
+        }
+        _ => ()
+    }
+    let is_foreign_update = match ev {
+        .SessionUpdate { session_id, .. } => session_id != h.bound_session,
+        _ => false,
+    }
+    let opts = web.acp.BridgeOptions {
+        expected_session_id: .Some(h.bound_session.clone()),
+        active_prompt: h.client.active_prompt_request_id(),
+    }
+    if web.acp.ui_event_from_acp(ev, opts) is .Some(ui_ev) {
+        if is_foreign_update {
+            h.leaked_foreign_chunk = true
+        }
+        h.view.apply(ui_ev)
+    }
+}
+
+priv fn encode_snapshot(h: Harness) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("generation", h.generation)
+        w.field_bool("ready", h.client.is_ready())
+        w.field_bool("busy", h.client.is_busy())
+        w.field_bool("cancelling", h.client.is_cancelling())
+        w.field_u64("clientPendingPerms", h.client.pending_permission_count())
+        w.field_u64("clientPendingInbound", h.client.pending_inbound_count())
+        w.field_u64("viewPendingPerms", h.view.permissions.len())
+        w.field_bool("viewBusy", h.view.status.busy)
+        w.field_bool("viewHasForeignChunk", h.leaked_foreign_chunk)
+        w.field_u64("viewAssistantBytes", view_assistant_bytes(h.view))
+        w.field_bool("leakedNonOnce", h.leaked_non_once)
+        w.field_bool("leakedWrongSessionPerm", h.leaked_wrong_session_perm)
+        w.field_bool("embeddedNewlineSeen", h.embedded_newline_seen)
+        w.field_u64("cancel32800Count", h.cancel_32800_count)
+        w.field_u64("inboundOkReplyCount", h.inbound_ok_reply_count)
+        w.field_u64("inboundErrReplyCount", h.inbound_err_reply_count)
+        w.field_u64("agentCancelNotifCount", h.agent_cancel_notif_count)
+        w.field_str("lastAnsweredOutcome", h.last_answered_outcome)
+        match h.active_session {
+            .Some(sid) => w.field_str("activeSession", sid),
+            .None => w.field_null("activeSession"),
+        }
+        match h.last_seen_perm {
+            .Some(pid) => w.field_str("lastPermToken", pid.encode_token()),
+            .None => w.field_null("lastPermToken"),
+        }
+        match h.prev_gen_perm {
+            .Some(pid) => w.field_str("prevGenPermToken", pid.encode_token()),
+            .None => w.field_null("prevGenPermToken"),
+        }
+        w.field_bool("hasLivePerm", !h.live_perms.is_empty())
+        w.field_bool("hasPendingInbound", !h.live_inbounds.is_empty())
+    }
+    w.finish()
+}
+
+priv fn encode_reply(status: str, h: Harness) -> str {
+    let snap = encode_snapshot(h)
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("status", status)
+        if (try w.field_raw("snapshot", snap)) is .Err(_) {
+            ()
+        }
+    }
+    w.finish()
+}
+
+priv fn handle_command(mut h: Harness, line: [u8]) -> str {
+    let c = std.json.Cursor.new(line)
+    let op = (try { c.field("op")?.as_str()? }).ok() ?? ""
+    if op == "observe" {
+        return encode_reply("ok", h)
+    }
+    if op == "start_prompt" {
+        let sid = (try { c.field("session")?.as_str()? }).ok() ?? "s1"
+        let text = (try { c.field("text")?.as_str()? }).ok() ?? "hi"
+        let sent: Option<acp.RequestId> = try h.client.send_prompt(sid.clone(), [acp.ContentBlock.text(text.clone())])
+        if sent is .None {
+            return encode_reply("rejected", h)
+        }
+        h.bound_session = sid.clone()
+        h.active_session = .Some(sid)
+        h.view.apply(.TurnStarted { user_text: text })
+        pump_all(mut h)
+        return encode_reply("started", h)
+    }
+    if op == "agent_chunk" {
+        let sid = (try { c.field("session")?.as_str()? }).ok() ?? "s1"
+        let text = (try { c.field("text")?.as_str()? }).ok() ?? "delta"
+        let before_bytes = view_assistant_bytes(h.view)
+        let expect_delivery = h.client.is_busy() && h.active_session == .Some(sid.clone()) && text == "chunk"
+        if (try h.agent.notify_update(sid, .AgentMessageChunk { content: acp.ContentBlock.text(text) })) is .Err(_) {
+            return encode_reply("rejected", h)
+        }
+        pump_all(mut h)
+        if expect_delivery && view_assistant_bytes(h.view) <= before_bytes {
+            return encode_reply("chunk_dropped", h)
+        }
+        return encode_reply("chunked", h)
+    }
+    if op == "request_permission" {
+        let sid = (try { c.field("session")?.as_str()? }).ok() ?? "s1"
+        let kind = (try { c.field("kind")?.as_str()? }).ok() ?? "mixed"
+        let opts: Vec<acp.PermissionOption> = if kind == "once" {
+            [acp.PermissionOption { option_id: "ok", name: "Allow", kind: .AllowOnce }]
+        } else if kind == "always" {
+            [acp.PermissionOption { option_id: "always", name: "Always", kind: .AllowAlways }]
+        } else {
+            [
+                acp.PermissionOption { option_id: "ok", name: "Allow", kind: .AllowOnce },
+                acp.PermissionOption { option_id: "always", name: "Always", kind: .AllowAlways },
+            ]
+        }
+        let sent: Option<acp.RequestId> = try h.agent.request_permission(acp.RequestPermissionRequest {
+            session_id: sid,
+            tool_call: acp.ToolCallUpdate { tool_call_id: "tc-1", title: .Some("Run tool") },
+            options: move opts,
+        })
+        let .Some(req_id) = sent else {
+            return encode_reply("rejected", h)
+        }
+        h.inflight_perm_rpc_id = .Some(req_id.raw())
+        pump_all(mut h)
+        h.inflight_perm_rpc_id = .None
+        return encode_reply("requested", h)
+    }
+    if op == "approve_permission" {
+        let stale = (try { c.field("stale")?.as_bool()? }).ok() ?? false
+        if stale {
+            let .Some(pid) = h.prev_gen_perm else {
+                return encode_reply("unknown", h)
+            }
+            let effective_pid = if h.plant_stale_gen_bug {
+                acp.PermissionId.new(h.generation, pid.seq())
+            } else {
+                pid
+            }
+            let st = h.client.select_permission(effective_pid, .Some("ok"))
+            if st is .Queued {
+                remove_live_perm(mut h.live_perms, effective_pid)
+                h.view.apply(.PermissionResolved { id: effective_pid.encode_token() })
+                pump_all(mut h)
+                return encode_reply("queued", h)
+            }
+            return encode_reply("unknown", h)
+        }
+        let .Some(live) = (try h.live_perms.pop()).ok() else {
+            return encode_reply("already_resolved", h)
+        }
+        let st = h.client.select_permission(live.id, .Some("ok"))
+        if st is .Queued {
+            h.view.apply(.PermissionResolved { id: live.id.encode_token() })
+            pump_all(mut h)
+            if h.last_answered_outcome != "selected:ok" {
+                return encode_reply("approve_failed", h)
+            }
+            return encode_reply("queued", h)
+        }
+        return encode_reply("approve_failed", h)
+    }
+    if op == "agent_cancel_perm" {
+        let .Some(live) = (try h.live_perms.pop()).ok() else {
+            return encode_reply("already_resolved", h)
+        }
+        let before_perms = h.client.pending_permission_count()
+        let before_32800 = h.cancel_32800_count
+        let note = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":${live.rpc_id}}}"
+        if h.client.feed(note) is .Some(ev) {
+            on_client_event(mut h, move ev)
+        }
+        pump_all(mut h)
+        if h.client.pending_permission_count() + 1u64 != before_perms || h.cancel_32800_count != before_32800 + 1u64 {
+            return encode_reply("cancel_failed", h)
+        }
+        return encode_reply("cancelled_live_perm", h)
+    }
+    if op == "request_fs_read" {
+        let sid = (try { c.field("session")?.as_str()? }).ok() ?? "s1"
+        let rpc_id = h.next_agent_inbound_rpc_id
+        h.next_agent_inbound_rpc_id += 1i64
+        let before_inb = h.client.pending_inbound_count()
+        h.inflight_inbound_rpc_id = .Some(rpc_id)
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":${rpc_id},\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"${sid}\",\"path\":\"/tmp/demo.txt\"}}"
+        if h.client.feed(req) is .Some(ev) {
+            on_client_event(mut h, move ev)
+        }
+        pump_all(mut h)
+        h.inflight_inbound_rpc_id = .None
+        if h.client.pending_inbound_count() != before_inb + 1u64 {
+            return encode_reply("fs_request_failed", h)
+        }
+        return encode_reply("fs_requested", h)
+    }
+    if op == "reply_fs_read" {
+        let .Some(live) = (try h.live_inbounds.pop()).ok() else {
+            return encode_reply("already_resolved", h)
+        }
+        let as_error = (try { c.field("asError")?.as_bool()? }).ok() ?? false
+        let before_inb = h.client.pending_inbound_count()
+        let before_ok = h.inbound_ok_reply_count
+        let before_err = h.inbound_err_reply_count
+        let st: Option<acp.ReplyStatus> = if as_error {
+            let err = jsonrpc.RpcError {
+                code: acp.ERR_RESOURCE_NOT_FOUND,
+                message: "not found",
+                data: .Some("{\n  \"path\": \"/tmp/demo.txt\"\n}"),
+            }
+            try h.client.reply_error(live.id, err)
+        } else {
+            try h.client.reply_fs_read(live.id, "line1\nline2")
+        }
+        let .Some(.Queued) = st else {
+            return encode_reply("reply_failed", h)
+        }
+        pump_all(mut h)
+        let emitted_ok = if as_error {
+            h.inbound_err_reply_count == before_err + 1u64
+        } else {
+            h.inbound_ok_reply_count == before_ok + 1u64
+        }
+        if h.client.pending_inbound_count() + 1u64 != before_inb || !emitted_ok {
+            return encode_reply("reply_failed", h)
+        }
+        return encode_reply("replied", h)
+    }
+    if op == "agent_cancel_inbound" {
+        let .Some(live) = (try h.live_inbounds.pop()).ok() else {
+            return encode_reply("already_resolved", h)
+        }
+        let before_inb = h.client.pending_inbound_count()
+        let before_32800 = h.cancel_32800_count
+        let note = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":${live.rpc_id}}}"
+        if h.client.feed(note) is .Some(ev) {
+            on_client_event(mut h, move ev)
+        }
+        pump_all(mut h)
+        if h.client.pending_inbound_count() + 1u64 != before_inb || h.cancel_32800_count != before_32800 + 1u64 {
+            return encode_reply("cancel_failed", h)
+        }
+        return encode_reply("cancelled_live_inb", h)
+    }
+    if op == "cancel_turn" {
+        if !h.client.is_busy() {
+            return encode_reply("idle", h)
+        }
+        let sid = h.active_session.clone() ?? "s1"
+        let before_cancels = h.agent_cancel_notif_count
+        let res: Option<()> = try h.client.send_cancel(sid)
+        if res is .None {
+            return encode_reply("cancel_turn_failed", h)
+        }
+        h.live_perms.clear()
+        for p in h.view.permissions.clone() {
+            h.view.apply(.PermissionResolved { id: p.id.clone() })
+        }
+        pump_all(mut h)
+        if !h.client.is_cancelling() || h.client.pending_permission_count() != 0u64 || h.agent_cancel_notif_count != before_cancels + 1u64 {
+            return encode_reply("cancel_turn_failed", h)
+        }
+        return encode_reply("cancelling", h)
+    }
+    if op == "finish_prompt" {
+        let .Some(call) = h.active_call else {
+            return encode_reply("idle", h)
+        }
+        let reason_str = (try { c.field("reason")?.as_str()? }).ok() ?? "end_turn"
+        let reason: acp.StopReason = if reason_str == "cancelled" { .Cancelled } else { .EndTurn }
+        if (try h.agent.reply_prompt(call, reason)) is .Err(_) {
+            return encode_reply("rejected", h)
+        }
+        h.active_call = .None
+        pump_all(mut h)
+        return encode_reply("finished", h)
+    }
+    if op == "reconnect" {
+        let old_perm = h.last_seen_perm
+        let old_bound = h.bound_session.clone()
+        let next_gen = h.generation + 1u64
+        let plant = h.plant_stale_gen_bug
+        h.client.close()
+        let next_opt: Option<Harness> = try make_harness(next_gen, plant)
+        let .Some(next_h) = move next_opt else {
+            return encode_reply("error", h)
+        }
+        h = move next_h
+        h.bound_session = old_bound
+        h.prev_gen_perm = old_perm
+        return encode_reply("reconnected", h)
+    }
+    encode_reply("unknown_op", h)
+}
+
+priv fn run_driver() -> bool needs { std.sys.Stdio } {
+    let framer_opt: Option<acp.LineFramer> = try acp.LineFramer.new(1_048_576)
+    let .Some(framer) = move framer_opt else { return false }
+    let init_opt: Option<Harness> = try make_harness(1u64, false)
+    let .Some(h) = move init_opt else { return false }
+    let read_buf = std.bytes.Bytes.new()
+    let read_pos = 0u64
+    let line_buf = std.bytes.Bytes.new()
+    loop {
+        if read_pos < read_buf.len() {
+            match framer.feed(read_buf.view_range(read_pos, read_buf.len()), mut line_buf) {
+                .Line(consumed) => {
+                    read_pos += consumed
+                    if read_pos >= read_buf.len() {
+                        read_buf.clear()
+                        read_pos = 0
+                    }
+                    let c = std.json.Cursor.new(line_buf.view_of())
+                    let op = (try { c.field("op")?.as_str()? }).ok() ?? ""
+                    let reply = if op == "reset" {
+                        let plant = (try { c.field("plantBug")?.as_bool()? }).ok() ?? false
+                        let fresh_opt: Option<Harness> = try make_harness(1u64, plant)
+                        if move fresh_opt is .Some(fresh) {
+                            h = move fresh
+                            encode_reply("reset", h)
+                        } else {
+                            encode_reply("error", h)
+                        }
+                    } else {
+                        handle_command(mut h, line_buf.view_of())
+                    }
+                    let line_out = "${reply}\n"
+                    if (try std.sys.Stdio.write_out_no_sigpipe(line_out)) is .Err(_) {
+                        return true
+                    }
+                    continue
+                }
+                .TooLong(consumed) => {
+                    read_pos += consumed
+                    if read_pos >= read_buf.len() {
+                        read_buf.clear()
+                        read_pos = 0
+                    }
+                    continue
+                }
+                .NeedMore => {
+                    read_buf.clear()
+                    read_pos = 0
+                }
+            }
+        }
+        read_buf.clear()
+        read_pos = 0
+        let n_res = try std.sys.Stdio.read_in_max(mut read_buf, 65_536)
+        match move n_res {
+            .Ok(0u64) => return true,
+            .Ok(_) => continue,
+            .Err(_) => return false,
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        if run_driver() { 0u8 } else { 1u8 }
+    }
+}

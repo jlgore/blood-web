@@ -1,0 +1,496 @@
+/// High-level ACP v1 handshake, streaming prompt/load turns, cancel-escalation, and isolated `propose`.
+namespace acp.stdio
+
+/// Options for an isolated one-shot `propose` turn (no MCP servers, permissions auto-cancelled).
+pub struct ProposalOptions {
+    pub client_info: acp.Implementation
+    pub env: Option<Vec<str>> = .None
+    pub max_message_bytes: u64 = acp.DEFAULT_MAX_MESSAGE_BYTES
+    /// Total end-to-end budget across initialize + session/new + prompt (default 110 s).
+    pub total_timeout_ns: u64 = DEFAULT_PROPOSE_TIMEOUT_NS
+    pub init_timeout_ns: u64 = DEFAULT_INIT_TIMEOUT_NS
+    pub session_timeout_ns: u64 = DEFAULT_SESSION_TIMEOUT_NS
+    pub prompt_timeout_ns: u64 = DEFAULT_PROPOSE_TIMEOUT_NS
+    pub max_reply_bytes: u64 = DEFAULT_PROPOSE_MAX_BYTES
+    pub strip_code_fence: bool = true
+}
+
+/// Spawns the adapter, negotiates ACP v1 `initialize`, and opens a session with `mcp_servers`.
+///
+/// If initialization, session creation, or cancellation fails, the child process group is
+/// terminated cleanly before returning the error.
+pub fn Connection.connect(
+    move options: SpawnOptions,
+    mcp_servers: Vec<acp.McpServer>,
+    init_timeout_ns: u64 = DEFAULT_INIT_TIMEOUT_NS,
+    session_timeout_ns: u64 = DEFAULT_SESSION_TIMEOUT_NS,
+    cancel: Option<view CancelToken> = .None,
+) -> Connection needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MissingExecutable, SpawnError, acp.InvalidConfig, acp.InvalidState, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure, ProtocolError, RpcFailure } {
+    if is_token_cancelled(cancel) {
+        fail Cancelled { message: "connect cancelled before spawn" }
+    }
+    let cwd = options.cwd.clone()
+    let conn = Connection.spawn(move options)?
+    errdefer conn.close()
+    let _ = conn.initialize_with_cancel(init_timeout_ns, cancel)?
+    let _ = conn.new_session_with_cancel(
+        acp.NewSessionRequest { cwd, mcp_servers: mcp_servers.clone() },
+        session_timeout_ns,
+        cancel,
+    )?
+    conn
+}
+
+/// Runs the ACP v1 `initialize` handshake within `timeout_ns`, honoring `cancel`.
+pub fn Connection.initialize_with_cancel(
+    mut conn: Connection,
+    timeout_ns: u64,
+    cancel: Option<view CancelToken>,
+) -> acp.InitializeResponse needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidState, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure, ProtocolError, RpcFailure } {
+    if is_token_cancelled(cancel) {
+        fail Cancelled { message: "initialize cancelled" }
+    }
+    if timeout_ns == 0 {
+        fail Timeout { message: "initialize timed out" }
+    }
+    let deadline = saturating_add_u64(std.sys.Clock.now(), timeout_ns)
+    let req_id = conn.client.send_initialize()?
+    let finished = false
+    defer if !finished {
+        conn.abort_request(req_id)
+    }
+    conn.flush_until(deadline, cancel)?
+    loop {
+        let rem = remaining_ns(deadline)
+        if rem == 0 {
+            fail Timeout { message: "initialize timed out" }
+        }
+        match step_transport(mut conn, rem, cancel)? {
+            .Event { event } => match move event {
+                .Initialized { request, response } if request == req_id => {
+                    finished = true
+                    return response
+                }
+                .RequestFailed { request, error } if request == req_id => {
+                    finished = true
+                    fail RpcFailure { code: error.code, message: error.message }
+                }
+                .ResponseDecodeError { request, message } if request == req_id => {
+                    finished = true
+                    fail ProtocolError { message }
+                }
+                .ProtocolError { message } => fail ProtocolError { message },
+                other => push_deferred_event(mut conn, move other)?,
+            },
+            .Timeout => fail Timeout { message: "initialize timed out" },
+            .Cancelled => fail Cancelled { message: "initialize cancelled" },
+            .Eof | .Closed => fail Closed { message: "adapter exited during initialize" },
+        }
+    }
+}
+
+/// Runs the ACP v1 `initialize` handshake within `timeout_ns`.
+pub fn Connection.initialize(
+    mut conn: Connection,
+    timeout_ns: u64 = DEFAULT_INIT_TIMEOUT_NS,
+) -> acp.InitializeResponse needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidState, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure, ProtocolError, RpcFailure } {
+    conn.initialize_with_cancel(timeout_ns, .None)?
+}
+
+/// Sends `session/new` within `timeout_ns`, preserving unrelated events without spinning.
+pub fn Connection.new_session_with_cancel(
+    mut conn: Connection,
+    req: acp.NewSessionRequest,
+    timeout_ns: u64,
+    cancel: Option<view CancelToken>,
+) -> acp.NewSessionResponse needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidConfig, acp.InvalidState, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure, ProtocolError, RpcFailure } {
+    if is_token_cancelled(cancel) {
+        fail Cancelled { message: "session/new cancelled" }
+    }
+    if timeout_ns == 0 {
+        fail Timeout { message: "session/new timed out" }
+    }
+    let deadline = saturating_add_u64(std.sys.Clock.now(), timeout_ns)
+    let req_id = conn.client.send_session_new(req)?
+    let finished = false
+    defer if !finished {
+        conn.abort_request(req_id)
+    }
+    conn.flush_until(deadline, cancel)?
+    loop {
+        let rem = remaining_ns(deadline)
+        if rem == 0 {
+            fail Timeout { message: "session/new timed out" }
+        }
+        match step_transport(mut conn, rem, cancel)? {
+            .Event { event } => match move event {
+                .SessionCreated { request, response } if request == req_id => {
+                    finished = true
+                    return response
+                }
+                .RequestFailed { request, error } if request == req_id => {
+                    finished = true
+                    fail RpcFailure { code: error.code, message: error.message }
+                }
+                .ResponseDecodeError { request, message } if request == req_id => {
+                    finished = true
+                    fail ProtocolError { message }
+                }
+                other => push_deferred_event(mut conn, move other)?,
+            },
+            .Timeout => fail Timeout { message: "session/new timed out" },
+            .Cancelled => fail Cancelled { message: "session/new cancelled" },
+            .Eof | .Closed => fail Closed { message: "adapter exited during session/new" },
+        }
+    }
+}
+
+/// Sends `session/new` within `timeout_ns`.
+pub fn Connection.new_session(
+    mut conn: Connection,
+    req: acp.NewSessionRequest,
+    timeout_ns: u64 = DEFAULT_SESSION_TIMEOUT_NS,
+) -> acp.NewSessionResponse needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidConfig, acp.InvalidState, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure, ProtocolError, RpcFailure } {
+    conn.new_session_with_cancel(req, timeout_ns, .None)?
+}
+
+/// Begins a streaming `session/load` replay turn. Must be consumed via `Connection.end_load_session`.
+pub fn Connection.begin_load_session(
+    mut conn: Connection,
+    req: acp.LoadSessionRequest,
+    timeout_ns: u64 = DEFAULT_SESSION_TIMEOUT_NS,
+    cancel: Option<view CancelToken> = .None,
+) -> LoadTurn needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidState, acp.UnsupportedCapability, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    if is_token_cancelled(cancel) {
+        fail Cancelled { message: "session/load cancelled" }
+    }
+    if timeout_ns == 0 {
+        fail Timeout { message: "session/load timed out" }
+    }
+    let deadline = saturating_add_u64(std.sys.Clock.now(), timeout_ns)
+    let req_id = conn.client.send_session_load(req)?
+    let sent = false
+    defer if !sent {
+        conn.abort_request(req_id)
+    }
+    conn.flush_until(deadline, cancel)?
+    sent = true
+    LoadTurn { request: req_id, deadline_ns: deadline, finished: false }
+}
+
+/// Advances a streaming `LoadTurn`, yielding replayed events or the final `LoadSessionResponse`.
+pub fn Connection.next_load_event(
+    mut conn: Connection,
+    mut turn: LoadTurn,
+    cancel: Option<view CancelToken> = .None,
+) -> LoadStep needs { std.sys.Clock, std.tasks.Tasks } fails { Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure, ProtocolError, RpcFailure } {
+    let rem = remaining_ns(turn.deadline_ns)
+    if rem == 0 {
+        fail Timeout { message: "session/load timed out" }
+    }
+    match step_transport(mut conn, rem, cancel)? {
+        .Event { event } => match move event {
+            .SessionLoaded { request, response, .. } if request == turn.request => {
+                turn.finished = true
+                .Loaded { response }
+            }
+            .RequestFailed { request, error } if request == turn.request => {
+                turn.finished = true
+                fail RpcFailure { code: error.code, message: error.message }
+            }
+            .ResponseDecodeError { request, message } if request == turn.request => {
+                turn.finished = true
+                fail ProtocolError { message }
+            }
+            other => .Event { event: move other },
+        },
+        .Timeout => fail Timeout { message: "session/load timed out" },
+        .Cancelled => fail Cancelled { message: "session/load cancelled" },
+        .Eof | .Closed => fail Closed { message: "adapter exited during session/load" },
+    }
+}
+
+/// Consumes a linear `LoadTurn`, cleaning up pending metadata if the load did not finish.
+pub fn Connection.end_load_session(mut conn: Connection, move turn: LoadTurn) {
+    let LoadTurn { request, finished, .. } = move turn
+    if !finished {
+        conn.abort_request(request)
+    }
+}
+
+/// Sends `session/load`, buffering any replayed events into `deferred_events` for later `step()`.
+pub fn Connection.load_session(
+    mut conn: Connection,
+    req: acp.LoadSessionRequest,
+    timeout_ns: u64 = DEFAULT_SESSION_TIMEOUT_NS,
+) -> acp.LoadSessionResponse needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidState, acp.UnsupportedCapability, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure, ProtocolError, RpcFailure } {
+    let turn = conn.begin_load_session(req, timeout_ns, .None)?
+    defer conn.end_load_session(move turn)
+    loop {
+        match conn.next_load_event(mut turn, .None)? {
+            .Loaded { response } => return response,
+            .Event { event } => push_deferred_event(mut conn, move event)?,
+        }
+    }
+}
+
+/// Starts a deadline-bounded `session/prompt` turn, checking cancellation and `timeout_ns`
+/// BEFORE encoding or transmitting a single byte.
+///
+/// Returns a linear `PromptTurn` that must be consumed via `Connection.end_prompt` (which
+/// automatically retires `conn` if the turn was abandoned, timed out, or cancelled).
+pub fn Connection.begin_prompt(
+    mut conn: Connection,
+    move session_id: str,
+    prompt: Vec<acp.ContentBlock>,
+    timeout_ns: u64,
+    cancel: Option<view CancelToken> = .None,
+) -> PromptTurn needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidState, acp.UnsupportedCapability, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure } {
+    if is_token_cancelled(cancel) {
+        fail Cancelled { message: "session/prompt cancelled" }
+    }
+    if timeout_ns == 0 {
+        fail Timeout { message: "session/prompt timed out" }
+    }
+    let deadline = saturating_add_u64(std.sys.Clock.now(), timeout_ns)
+    let req_id = conn.client.send_prompt(move session_id, prompt)?
+    let sent = false
+    defer if !sent {
+        conn.abort_request(req_id)
+    }
+    conn.flush_until(deadline, cancel)?
+    sent = true
+    PromptTurn { request: req_id, deadline_ns: deadline, finished: false }
+}
+
+/// Advances an active `PromptTurn`, flushing any replies queued by the caller and returning
+/// either the next `acp.Event` or `.Finished { stop_reason }`.
+pub fn Connection.next_prompt_event(
+    mut conn: Connection,
+    mut turn: PromptTurn,
+    cancel: Option<view CancelToken> = .None,
+) -> PromptStep needs { std.sys.Clock, std.tasks.Tasks } fails { Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure, ProtocolError, RpcFailure } {
+    if conn.has_pending_writes() {
+        conn.flush_until(turn.deadline_ns, cancel)?
+    }
+    let rem = remaining_ns(turn.deadline_ns)
+    if rem == 0 {
+        fail Timeout { message: "session/prompt timed out" }
+    }
+    match step_transport(mut conn, rem, cancel)? {
+        .Event { event } => match move event {
+            .PromptFinished { request, stop_reason, .. } if request == turn.request => {
+                turn.finished = true
+                .Finished { stop_reason }
+            }
+            .RequestFailed { request, error } if request == turn.request => {
+                turn.finished = true
+                fail RpcFailure { code: error.code, message: error.message }
+            }
+            .ResponseDecodeError { request, message } if request == turn.request => {
+                turn.finished = true
+                fail ProtocolError { message }
+            }
+            other => .Event { event: move other },
+        },
+        .Timeout => fail Timeout { message: "session/prompt timed out" },
+        .Cancelled => fail Cancelled { message: "session/prompt cancelled" },
+        .Eof | .Closed => fail Closed { message: "adapter closed during prompt" },
+    }
+}
+
+/// Consumes a linear `PromptTurn`; if the turn did not complete normally, retires `conn` so
+/// abandoned prompts cannot pollute subsequent turns with stale permissions or responses.
+pub fn Connection.end_prompt(mut conn: Connection, move turn: PromptTurn) {
+    let PromptTurn { finished, .. } = move turn
+    if !finished {
+        retire_connection(mut conn)
+    }
+}
+
+/// Runs a `session/prompt` turn to completion and returns `(stop_reason, events)`.
+///
+/// On timeout or cancellation, retires `conn` cleanly before returning the error.
+pub fn Connection.prompt_collect(
+    mut conn: Connection,
+    move session_id: str,
+    prompt: Vec<acp.ContentBlock>,
+    timeout_ns: u64,
+    cancel: Option<view CancelToken> = .None,
+) -> (acp.StopReason, Vec<acp.Event>) needs { std.sys.Clock, std.tasks.Tasks } fails { acp.InvalidState, acp.UnsupportedCapability, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure, ProtocolError, RpcFailure } {
+    let turn = conn.begin_prompt(move session_id, prompt, timeout_ns, cancel)?
+    defer conn.end_prompt(move turn)
+    let events: Vec<acp.Event> = []
+    loop {
+        match conn.next_prompt_event(mut turn, cancel)? {
+            .Finished { stop_reason } => return (stop_reason, move events),
+            .Event { event } => events.push(move event),
+        }
+    }
+}
+
+/// Sends `session/cancel` for `session_id` and waits up to `grace_ns` (default 4 s) for the
+/// correlated active prompt turn to finish; returns `true` if terminated cleanly, or `false` if
+/// escalation (disconnect/close) is required. Preserves unrelated events without spinning.
+pub fn Connection.cancel_and_wait(
+    mut conn: Connection,
+    session_id: str,
+    grace_ns: u64 = DEFAULT_CANCEL_GRACE_NS,
+) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let .Some(target_req) = conn.client.active_prompt_request_id() else {
+        return true
+    }
+    if grace_ns == 0 {
+        return false
+    }
+    let deadline = saturating_add_u64(std.sys.Clock.now(), grace_ns)
+    let send_res: Option<()> = try conn.client.send_cancel(session_id)
+    if send_res is .None {
+        return false
+    }
+    let flush_res: Option<()> = try conn.flush_until(deadline, .None)
+    if flush_res is .None {
+        return false
+    }
+    loop {
+        let rem = remaining_ns(deadline)
+        if rem == 0 {
+            return false
+        }
+        let step_opt: Option<StepResult> = try step_transport(mut conn, rem, .None)
+        let .Some(step) = move step_opt else {
+            return false
+        }
+        match move step {
+            .Event { event: .PromptFinished { request, .. } } if request == target_req => return true,
+            .Event { event: .RequestFailed { request, .. } } if request == target_req => return true,
+            .Event { event: .ResponseDecodeError { request, .. } } if request == target_req => return true,
+            .Event { event: other } => {
+                let push_res: Option<()> = try push_deferred_event(mut conn, move other)
+                if push_res is .None {
+                    return false
+                }
+            }
+            .Timeout | .Cancelled | .Eof | .Closed => return false,
+        }
+    }
+}
+
+/// Runs an isolated one-shot proposal turn on a fresh subprocess with no MCP servers, all
+/// permissions auto-cancelled, one recomputed end-to-end deadline across all phases, and
+/// cooperative cancellation.
+///
+/// Only accepts `agent_message_chunk` text updates belonging to the created proposal session.
+/// Fails immediately on framing/decoding `ProtocolError` (e.g. oversized chunks) or `ReplyTooLarge`.
+/// Always terminates the subprocess group on exit.
+pub fn propose_cancellable(
+    spec: acp.AdapterSpec,
+    cwd: str,
+    prompt: Vec<acp.ContentBlock>,
+    options: ProposalOptions,
+    cancel: Option<view CancelToken>,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MissingExecutable, SpawnError, acp.InvalidConfig, acp.InvalidState, acp.UnsupportedCapability, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure, ProtocolError, ReplyTooLarge, RpcFailure } {
+    if is_token_cancelled(cancel) {
+        fail Cancelled { message: "proposal cancelled before start" }
+    }
+    if options.total_timeout_ns == 0 {
+        fail Timeout { message: "proposal timed out before start" }
+    }
+    let total_deadline = saturating_add_u64(std.sys.Clock.now(), options.total_timeout_ns)
+    let c_opts = acp.Client.Options {
+        client_info: options.client_info.clone(),
+        max_message_bytes: options.max_message_bytes,
+        reject_all_permissions: true,
+    }
+    let spawn = SpawnOptions {
+        spec: spec.clone(),
+        cwd: cwd.clone(),
+        env: options.env.clone(),
+        process_timeout_ns: options.total_timeout_ns,
+        client: move c_opts,
+    }
+    let conn = Connection.spawn(move spawn)?
+    defer conn.close()
+    let reply = std.bytes.Bytes.new()
+    let max_bytes = options.max_reply_bytes
+    let init_budget = min_u64(options.init_timeout_ns, remaining_ns(total_deadline))
+    let _ = conn.initialize_with_cancel(init_budget, cancel)?
+    let sess_budget = min_u64(options.session_timeout_ns, remaining_ns(total_deadline))
+    let sess = conn.new_session_with_cancel(
+        acp.NewSessionRequest { cwd: cwd.clone(), mcp_servers: [] },
+        sess_budget,
+        cancel,
+    )?
+    let expected_sid = sess.session_id
+    let prompt_budget = min_u64(options.prompt_timeout_ns, remaining_ns(total_deadline))
+    let sid_check = expected_sid.clone()
+    let reason = {
+        let turn = conn.begin_prompt(move expected_sid, prompt, prompt_budget, cancel)?
+        defer conn.end_prompt(move turn)
+        loop {
+            match conn.next_prompt_event(mut turn, cancel)? {
+                .Finished { stop_reason } => break stop_reason,
+                .Event { event } => match move event {
+                    .ProtocolError { message } => {
+                        fail ProtocolError { message: "proposal stream error: ${message}" }
+                    }
+                    .SessionUpdate {
+                        session_id,
+                        update: .AgentMessageChunk { content: .Text { text }, .. },
+                    } if session_id == sid_check => {
+                        if text.len() > max_bytes || reply.len() > max_bytes - text.len() {
+                            fail ReplyTooLarge {
+                                limit: max_bytes,
+                                message: "proposal reply exceeded max_reply_bytes (${max_bytes})",
+                            }
+                        }
+                        reply.push_bytes(text)
+                    }
+                    _ => ()
+                },
+            }
+        }
+    }
+    if !(reason is .EndTurn) {
+        fail ProtocolError { message: "proposal stopped before completion (${reason.as_str()})" }
+    }
+    let text = reply.into_str_lossy()
+    if options.strip_code_fence { acp.strip_code_fence(text) } else { text }
+}
+
+/// Runs an isolated one-shot proposal turn without an external cancellation token.
+pub fn propose(
+    spec: acp.AdapterSpec,
+    cwd: str,
+    prompt: Vec<acp.ContentBlock>,
+    options: ProposalOptions,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MissingExecutable, SpawnError, acp.InvalidConfig, acp.InvalidState, acp.UnsupportedCapability, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure, ProtocolError, ReplyTooLarge, RpcFailure } {
+    propose_cancellable(spec, cwd, prompt, options, .None)?
+}
+
+/// Like `propose_cancellable`, and verifies the returned reply is a valid JSON object.
+pub fn propose_json(
+    spec: acp.AdapterSpec,
+    cwd: str,
+    prompt: Vec<acp.ContentBlock>,
+    options: ProposalOptions,
+    cancel: Option<view CancelToken> = .None,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MissingExecutable, SpawnError, acp.InvalidConfig, acp.InvalidState, acp.UnsupportedCapability, acp.TooManyPending, acp.EncodeError, Closed, Cancelled, Timeout, EmbeddedNewline, IoFailure, ProtocolError, ReplyTooLarge, RpcFailure } {
+    let text = propose_cancellable(spec, cwd, prompt, options, cancel)?
+    let compact = acp.compact_json(text) catch {
+        err => fail ProtocolError { message: "expected structured JSON proposal: ${err.message}" },
+    }
+    if compact.is_empty() || compact.byte(0) != '{' {
+        fail ProtocolError { message: "expected a JSON object proposal" }
+    }
+    compact
+}
+
+priv fn remaining_ns(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { 0u64 } else { deadline - now }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}

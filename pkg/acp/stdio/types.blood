@@ -1,0 +1,177 @@
+/// Public types, narrowed failure structs, timeout constants, and `CancelToken` for `acp.stdio`.
+namespace acp.stdio
+
+/// Default timeout for `initialize` (20 seconds).
+pub const DEFAULT_INIT_TIMEOUT_NS: u64 = 20_000_000_000
+
+/// Default timeout for `session/new` and `session/load` (45 seconds).
+pub const DEFAULT_SESSION_TIMEOUT_NS: u64 = 45_000_000_000
+
+/// Default total timeout for an isolated proposal turn (110 seconds, below Spinal Cut's 120 s cap).
+pub const DEFAULT_PROPOSE_TIMEOUT_NS: u64 = 110_000_000_000
+
+/// Default grace period after `session/cancel` before escalating to disconnect (4 seconds).
+pub const DEFAULT_CANCEL_GRACE_NS: u64 = 4_000_000_000
+
+/// Default cap on collected text bytes during `propose` (1 MiB).
+pub const DEFAULT_PROPOSE_MAX_BYTES: u64 = 1_048_576
+
+/// Adapter executable could not be resolved on `PATH` or is not a spawnable binary.
+@derive(Eq, Show)
+pub struct MissingExecutable {
+    pub command: str
+    pub message: str
+}
+
+/// OS subprocess spawn failed.
+@derive(Eq, Show)
+pub struct SpawnError {
+    pub message: str
+}
+
+/// Underlying stdio/pipe I/O failure.
+@derive(Eq, Show)
+pub struct IoFailure {
+    pub message: str
+}
+
+/// Outbound ACP frame contained an embedded CR or LF byte.
+@derive(Eq, Show)
+pub struct EmbeddedNewline {
+    pub message: str
+}
+
+/// Operation deadline expired before completion.
+@derive(Eq, Show)
+pub struct Timeout {
+    pub message: str
+}
+
+/// Operation was cancelled via `CancelToken`.
+@derive(Eq, Show)
+pub struct Cancelled {
+    pub message: str
+}
+
+/// Connection or child process pipe closed before completion.
+@derive(Eq, Show)
+pub struct Closed {
+    pub message: str
+}
+
+/// Wire-level protocol, framing, or response-decoding violation.
+@derive(Eq, Show)
+pub struct ProtocolError {
+    pub message: str
+}
+
+/// Collected proposal reply exceeded `ProposalOptions.max_reply_bytes`.
+@derive(Eq, Show)
+pub struct ReplyTooLarge {
+    pub limit: u64
+    pub message: str
+}
+
+/// Remote ACP peer answered a request with a JSON-RPC error object.
+@derive(Eq, Show)
+pub struct RpcFailure {
+    pub code: i32
+    pub message: str
+}
+
+/// Thread-safe cooperative cancellation token backed by Blood's `std.tasks.CancelSource`.
+///
+/// Linear: clone handles with `CancelToken.share` and release every handle with `CancelToken.release`.
+pub linear struct CancelToken {
+    priv source: std.tasks.CancelSource
+}
+
+/// Creates a new uncancelled `CancelToken`.
+pub fn CancelToken.new() -> CancelToken {
+    CancelToken { source: std.tasks.CancelSource.new() }
+}
+
+/// Shares another linear handle to the same underlying `CancelSource`.
+pub fn CancelToken.share(t: CancelToken) -> CancelToken {
+    CancelToken { source: t.source.share() }
+}
+
+/// Signals cancellation to any operation observing this token.
+pub fn CancelToken.cancel(t: CancelToken) {
+    t.source.cancel()
+}
+
+/// Reports whether cancellation has been signaled.
+pub fn CancelToken.is_cancelled(t: CancelToken) -> bool {
+    t.source.is_cancelled()
+}
+
+/// Releases this `CancelToken` handle.
+pub fn CancelToken.release(move t: CancelToken) {
+    let CancelToken { source } = move t
+    source.close()
+}
+
+/// Safe stderr disposition for spawned ACP adapter processes.
+///
+/// Disallows `.MergeStdout` (which contaminates NDJSON) and unconsumed `.Capture`.
+@derive(Eq, Show)
+pub enum StderrMode {
+    Null
+    Inherit
+    File { path: str, append: bool = false }
+}
+
+/// Options for spawning an ACP v1 adapter subprocess.
+pub struct SpawnOptions {
+    pub spec: acp.AdapterSpec
+    pub cwd: str
+    pub env: Option<Vec<str>> = .None
+    pub stderr: StderrMode = .Null
+    /// Optional OS-enforced subprocess lifetime cap in nanoseconds (`0` = no fixed lifetime cap).
+    pub process_timeout_ns: u64 = 0
+    pub client: acp.Client.Options
+}
+
+/// Result of one `Connection.step` call.
+@derive(Eq, Show)
+pub enum StepResult {
+    Event { event: acp.Event }
+    Timeout
+    Cancelled
+    Eof
+    Closed
+}
+
+/// Linear handle for an in-flight `session/prompt` turn driven with `next_prompt_event`.
+///
+/// Must be consumed via `Connection.end_prompt`; if the turn did not complete normally,
+/// `end_prompt` retires the connection so abandoned turns cannot leak stale permissions.
+pub linear struct PromptTurn {
+    priv request: acp.RequestId
+    priv deadline_ns: u64
+    priv finished: bool
+}
+
+/// Result of one `Connection.next_prompt_event` poll during a `PromptTurn`.
+@derive(Eq, Show)
+pub enum PromptStep {
+    Event { event: acp.Event }
+    Finished { stop_reason: acp.StopReason }
+}
+
+/// Linear handle for an in-flight `session/load` replay driven with `next_load_event`.
+///
+/// Must be consumed via `Connection.end_load_session`.
+pub linear struct LoadTurn {
+    priv request: acp.RequestId
+    priv deadline_ns: u64
+    priv finished: bool
+}
+
+/// Result of one `Connection.next_load_event` poll during a `LoadTurn`.
+@derive(Eq, Show)
+pub enum LoadStep {
+    Event { event: acp.Event }
+    Loaded { response: acp.LoadSessionResponse }
+}
